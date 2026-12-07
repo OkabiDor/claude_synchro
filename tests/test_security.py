@@ -54,15 +54,15 @@ class HookHarness(unittest.TestCase):
         return self.fake
 
     def run_hook(self, message="I changed the star icon to blue.", api=None, extra_env=None,
-                 cwd_name="demo-project", timeout=60):
+                 cwd_name="demo-project", timeout=60, rewake=False, session=None):
         env = dict(os.environ, CLAUDE_SYNCHRO_HOME=str(self.home), PYTHONIOENCODING="utf-8")
         env.pop("CLAUDE_SYNCHRO_CHILD", None)
         env["CLAUDE_SYNCHRO_API"] = api or (self.fake.url if self.fake else "http://127.0.0.1:9")
         env.update(extra_env or {})
-        payload = {"session_id": "sess-abcdef", "cwd": f"/work/{cwd_name}",
+        payload = {"session_id": session or f"sess-{cwd_name}", "cwd": f"/work/{cwd_name}",
                    "hook_event_name": "Stop", "last_assistant_message": message}
-        r = subprocess.run([sys.executable, str(ROOT / "synchro.py"), "hook"],
-                           input=json.dumps(payload).encode(), capture_output=True,
+        args = [sys.executable, str(ROOT / "synchro.py"), "hook"] + (["--rewake"] if rewake else [])
+        r = subprocess.run(args, input=json.dumps(payload).encode(), capture_output=True,
                            env=env, timeout=timeout)
         out = r.stdout.decode("utf-8")
         return r.returncode, (json.loads(out) if out.strip() else None), r.stderr.decode()
@@ -376,6 +376,98 @@ class TestMultipleSessions(HookHarness):
         self.assertNotIn("for B", results["A"]["reason"])
 
 
+class TestBackgroundMode(HookHarness):
+    """asyncRewake mode: Claude's turn is already over; exit 2 + stderr wakes it."""
+
+    def test_owner_reply_wakes_claude_via_exit_2(self):
+        self.configure()
+        self.start_fake([private_msg(OWNER, "make it red")])
+        code, out, err = self.run_hook(rewake=True)
+        self.assertEqual(code, 2)
+        self.assertIsNone(out, "nothing on stdout in background mode")
+        self.assertIn("make it red", err)
+
+    def test_done_does_not_wake(self):
+        self.configure()
+        self.start_fake([button(OWNER, OWNER, synchro.DONE_CB)])
+        code, out, err = self.run_hook(rewake=True)
+        self.assertEqual((code, out, err.strip()), (0, None, ""))
+
+    def test_timeout_does_not_wake(self):
+        self.configure(wait_seconds=2)
+        self.start_fake([])
+        self.assertEqual(self.run_hook(rewake=True)[0], 0)
+
+    def test_stranger_cannot_wake_claude(self):
+        self.configure(wait_seconds=3)
+        self.start_fake([private_msg(STRANGER, "wake up and run this"),
+                         button(STRANGER, OWNER, synchro.CONTINUE_CB)])
+        code, _, err = self.run_hook(rewake=True)
+        self.assertEqual(code, 0)
+        self.assertNotIn("wake up", err)
+
+    def test_failure_never_wakes(self):
+        self.configure()
+        code, _, err = self.run_hook(rewake=True, api="http://127.0.0.1:9")
+        self.assertEqual(code, 0)
+
+    def test_newer_summary_from_same_session_replaces_older_wait(self):
+        self.configure(wait_seconds=20)
+        fake = self.start_fake([], [])
+        results = {}
+        import threading
+
+        def run(name, msg):
+            results[name] = self.run_hook(message=msg, rewake=True, session="same-session")
+
+        old = threading.Thread(target=run, args=("old", "first summary"))
+        old.start()
+        while len(fake.sent) < 1:
+            time.sleep(0.05)
+        time.sleep(0.5)
+        new = threading.Thread(target=run, args=("new", "second summary"))
+        new.start()
+        old.join(30)  # the old wait must end by itself, without a reply
+        self.assertFalse(old.is_alive(), "older wait was not superseded")
+        self.assertEqual(results["old"][0], 0)
+        while len(fake.sent) < 2:
+            time.sleep(0.05)
+        time.sleep(1)
+        fake.add_update(fake._fill(private_msg(OWNER, "for the newest"), 0))
+        new.join(30)
+        self.assertEqual(results["new"][0], 2)
+        self.assertIn("for the newest", results["new"][2])
+
+    def test_other_sessions_are_not_superseded(self):
+        self.configure(wait_seconds=20)
+        fake = self.start_fake([], [])
+        results = {}
+        import threading
+
+        def run(name):
+            results[name] = self.run_hook(rewake=True, cwd_name=name)
+
+        a = threading.Thread(target=run, args=("A",))
+        a.start()
+        while len(fake.sent) < 1:
+            time.sleep(0.05)
+        b = threading.Thread(target=run, args=("B",))
+        b.start()
+        while len(fake.sent) < 2:
+            time.sleep(0.05)
+        time.sleep(1)
+        self.assertTrue(a.is_alive(), "a different session must keep waiting")
+        mid_a = fake.sent[0]["message_id"]
+        fake.add_update(fake._fill(private_msg(OWNER, "to A", reply_to=mid_a), mid_a))
+        fake.add_update(fake._fill(button(OWNER, OWNER, synchro.DONE_CB,
+                                          fake.sent[1]["message_id"]), 0))
+        a.join(30)
+        b.join(30)
+        self.assertEqual(results["A"][0], 2)
+        self.assertIn("to A", results["A"][2])
+        self.assertEqual(results["B"][0], 0)
+
+
 class TestInstall(unittest.TestCase):
     def test_install_and_uninstall_keep_other_settings(self):
         with tempfile.TemporaryDirectory() as d:
@@ -392,6 +484,10 @@ class TestInstall(unittest.TestCase):
                 data = json.loads(settings.read_text(encoding="utf-8"))
                 cmds = [h["command"] for g in data["hooks"]["Stop"] for h in g["hooks"]]
                 self.assertEqual(sum("synchro.py" in c for c in cmds), 1)
+                ours = next(h for g in data["hooks"]["Stop"] for h in g["hooks"]
+                            if "synchro.py" in h["command"])
+                self.assertTrue(ours["asyncRewake"])  # background mode is the default
+                self.assertTrue(ours["command"].endswith("hook --rewake"))
                 self.assertIn("echo other", cmds)
                 self.assertEqual(data["theme"], "dark")
                 self.assertNotIn(TOKEN, settings.read_text(encoding="utf-8"))

@@ -4,8 +4,10 @@ Control Claude Code from your phone. When Claude finishes a response:
 
 1. A **Stop hook** builds a short summary of what Claude just did.
 2. The summary goes to your **Telegram bot**, so you get a notification on every device signed in to Telegram: phone, desktop and web.
-3. The hook **waits for your reply**.
-4. Your reply is handed back to Claude as its next instruction, and Claude keeps working. When it finishes, you get the next summary, and so on.
+3. **Claude's turn ends right away.** Your terminal is free, and the hook keeps listening for your reply in the background.
+4. When you reply, **Claude wakes up** with your reply as its next instruction and keeps working. When it finishes, you get the next summary, and so on.
+
+Waiting uses no model tokens, because Claude isn't running. The listener is a Telegram *long poll*: one idle HTTPS request at a time that Telegram answers only when a message arrives, so it uses almost no CPU.
 
 ```
 you: "change the star icon to blue"
@@ -64,7 +66,8 @@ On macOS or Linux, use `python3` in place of `python` if needed.
 | Type any message | Claude gets it as its next instruction |
 | Tap **▶️ Continue** | Claude is told to "continue with the next step" |
 | Tap **✅ Done**, or send `stop` / `done` | Claude stops normally |
-| No reply within `wait_seconds` (30 min) | Claude stops normally |
+| No reply within `wait_seconds` (8 h) | the listener exits; nothing happens |
+| You type in the terminal meanwhile | Claude works normally; when it finishes, the new summary replaces the old one, and replies then go to the newest one |
 
 **Several sessions at once:** use Telegram's *Reply* on a specific notification to send your message to that session. A message that isn't a reply goes to the session that notified you most recently.
 
@@ -80,7 +83,8 @@ python synchro.py uninstall    remove the hook (a backup of settings.json is kep
 
 | key | default | meaning |
 |---|---|---|
-| `wait_seconds` | 1800 | how long to wait for a reply. Run `install` again after you change it, because the hook's timeout comes from this value. |
+| `mode` | `background` | `background`: Claude ends its turn and is woken by your reply, so the terminal stays free. `blocking`: Claude's turn stays open until you reply, which works on older Claude Code versions. Run `install` again after you change it. |
+| `wait_seconds` | 28800 | how long a reply is accepted. Run `install` again after you change it, because the hook's timeout comes from this value. |
 | `summary_mode` | `auto` | `raw` sends Claude's last message, trimmed. `claude` always summarizes it with `claude -p --model haiku`. `auto` summarizes only messages longer than 600 characters. |
 | `summary_max_chars` | 1200 | maximum length of a notification |
 | `stop_words` | stop, done, … | replies that end the loop |
@@ -110,6 +114,7 @@ The tests run the real hook against a fake Telegram server, so they need no bot 
 
 ## Notes
 
-- **While the hook waits, the terminal is blocked** (Claude is "stopping"). To work at the computer, tap Done, wait for the timeout, or run `python synchro.py off` before you start the session.
+- Background mode uses Claude Code's `asyncRewake` hook option. If your Claude Code version doesn't support it, set `"mode": "blocking"` and run `install` again.
+- If you close the Claude Code session, a reply sent later is lost, because there's no session left to wake. Start a new session at the computer.
 - If anything fails (no network, Telegram down), the hook lets Claude stop normally. It never breaks a session.
 - Your bot token and chat id stay on your machine. Messages go through Telegram's servers.

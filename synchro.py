@@ -5,9 +5,11 @@ claude_synchro - remote control loop for Claude Code via Telegram.
 When Claude Code finishes a response, a Stop hook runs `synchro.py hook`:
   1. it builds a short summary of what Claude just did,
   2. sends it to your Telegram bot (so it shows up on every device: phone, desktop, web),
-  3. waits for your reply,
-  4. hands the reply back to Claude as its next instruction (Claude keeps working),
-     or lets Claude stop if you reply "stop" / tap Done / nobody answers in time.
+  3. lets Claude finish its turn (your terminal stays free) while a background hook
+     waits for your reply. The wait is a long poll that sits idle, so it uses no
+     model tokens and almost no CPU,
+  4. wakes Claude with your reply as its next instruction (Claude keeps working),
+     or does nothing if you reply "stop" / tap Done / nobody answers in time.
 
 Commands:
   python synchro.py setup       connect a Telegram bot (one time)
@@ -55,13 +57,18 @@ DEFAULT_CONFIG = {
     "enabled": True,
     "bot_token": "",
     "chat_id": None,
-    "wait_seconds": 1800,          # how long to wait for a reply before letting Claude stop
+    # "background": Claude finishes its turn right away and the terminal stays free; a
+    #               background hook waits for your reply and wakes Claude when it arrives.
+    # "blocking":   Claude's turn stays open (terminal busy) until you reply.
+    "mode": "background",
+    "wait_seconds": 28800,         # how long a reply is accepted (8 hours)
     "summary_mode": "auto",       # "auto" | "claude" | "raw"
     "summary_max_chars": 1200,
     "stop_words": ["stop", "done", "/stop", "/done", "enough", "end", "ok stop"],
 }
 
 DONE_CB = "__synchro_done__"
+SUPERSEDED = object()  # a newer summary from the same session replaced this wait
 CONTINUE_CB = "__synchro_continue__"
 
 
@@ -180,7 +187,9 @@ def try_lock() -> bool:
         return False
 
 
-def poll_once(tg: Telegram, long_poll: int = 20) -> None:
+def poll_once(tg: Telegram, long_poll: int = 50) -> None:
+    """One long poll: the request sits idle on Telegram's side until a message
+    arrives or `long_poll` seconds pass, so waiting costs almost nothing."""
     if not try_lock():
         time.sleep(1.5)
         return
@@ -285,14 +294,29 @@ def newest_pending_msg_id() -> int | None:
     return best.get("message_id") if best else None
 
 
-def wait_for_reply(tg: Telegram, cfg: dict, message_id: int, sent_at: float) -> str | None:
-    """Return the reply text, DONE_CB, or None on timeout."""
+def supersede_session(session_id: str) -> None:
+    """End older waits from the same Claude session (e.g. you typed in the terminal
+    meanwhile and Claude has finished again): only the newest summary takes replies."""
+    if not session_id:
+        return
+    for p in PENDING_DIR.glob("*.json"):
+        if load_json(p, {}).get("session_id") == session_id:
+            p.unlink(missing_ok=True)
+
+
+def wait_for_reply(tg: Telegram, cfg: dict, message_id: int, sent_at: float,
+                   session_id: str = ""):
+    """Return the reply text, DONE_CB, SUPERSEDED, or None on timeout."""
     chat_id = cfg["chat_id"]
     deadline = time.time() + cfg["wait_seconds"]
+    supersede_session(session_id)
     pending_file = PENDING_DIR / f"{os.getpid()}-{message_id}.json"
-    save_json(pending_file, {"message_id": message_id, "sent_at": sent_at, "pid": os.getpid()})
+    save_json(pending_file, {"message_id": message_id, "sent_at": sent_at, "pid": os.getpid(),
+                             "session_id": session_id})
     try:
         while time.time() < deadline:
+            if not pending_file.exists():
+                return SUPERSEDED
             for u in read_inbox():
                 if u.get("_received", 0) < sent_at - 1:
                     continue
@@ -407,7 +431,10 @@ def build_summary(hook: dict, cfg: dict) -> str:
 
 # ------------------------------------------------------------------------- the hook
 
-def run_hook() -> int:
+def run_hook(rewake: bool = False) -> int:
+    """Stop hook. With rewake=True it runs as a Claude Code `asyncRewake` hook:
+    Claude's turn has already ended, and exiting with code 2 wakes Claude with
+    the text written to stderr."""
     if os.environ.get("CLAUDE_SYNCHRO_CHILD"):
         return 0
     raw = sys.stdin.buffer.read().decode("utf-8", errors="replace")
@@ -434,13 +461,17 @@ def run_hook() -> int:
         message_id = msg["message_id"]
         log(f"sent summary for {project} (msg {message_id})")
 
-        reply = wait_for_reply(tg, cfg, message_id, sent_at)
+        reply = wait_for_reply(tg, cfg, message_id, sent_at, hook.get("session_id") or "")
     except Exception as e:
         log(f"hook error: {e}")
         return 0  # never break Claude Code because of a notification problem
 
+    if reply is SUPERSEDED:
+        log("superseded by a newer summary from the same session")
+        return 0
     if reply is None:
-        _safe_send(tg, cfg, "⏱ No reply — Claude stopped. Continue at the computer.", message_id)
+        _safe_send(tg, cfg, "⏱ No reply in time — replies to this message are no longer "
+                            "picked up. Continue at the computer.", message_id)
         log("timeout")
         return 0
     if reply == DONE_CB or reply.lower().strip() in cfg["stop_words"]:
@@ -455,6 +486,10 @@ def run_hook() -> int:
     reason = (f"The user sent this instruction from their phone (via claude_synchro):\n\n"
               f"{reply}\n\nCarry it out. Your final message should briefly say what you did, "
               f"since it will be sent to the user's phone.")
+    if rewake:
+        sys.stderr.write(reason)
+        sys.stderr.flush()
+        return 2  # wakes Claude with the reply
     sys.stdout.write(json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False))
     sys.stdout.flush()
     return 0
@@ -535,9 +570,9 @@ def pairing_chat(update: dict, code: str):
     return chat["id"]
 
 
-def hook_command() -> str:
+def hook_command(background: bool) -> str:
     py = Path(sys.executable).as_posix()
-    return f'"{py}" "{SCRIPT_PATH.as_posix()}" hook'
+    return f'"{py}" "{SCRIPT_PATH.as_posix()}" hook' + (" --rewake" if background else "")
 
 
 def cmd_install() -> int:
@@ -550,10 +585,14 @@ def cmd_install() -> int:
         group["hooks"] = [h for h in group.get("hooks", [])
                           if "synchro.py" not in h.get("command", "")]
     stop[:] = [g for g in stop if g.get("hooks")]
-    stop.append({"hooks": [{"type": "command", "command": hook_command(),
-                            "timeout": int(cfg["wait_seconds"]) + 120}]})
+    background = cfg.get("mode", "background") != "blocking"
+    entry = {"type": "command", "command": hook_command(background),
+             "timeout": int(cfg["wait_seconds"]) + 120}
+    if background:
+        entry["asyncRewake"] = True
+    stop.append({"hooks": [entry]})
     save_json(SETTINGS_PATH, settings)
-    print(f"Stop hook installed in {SETTINGS_PATH}")
+    print(f"Stop hook installed in {SETTINGS_PATH} ({'background' if background else 'blocking'} mode)")
     print("It applies to Claude Code sessions started from now on.")
     return 0
 
@@ -590,6 +629,7 @@ def cmd_status() -> int:
     print(f"enabled:      {cfg['enabled']}")
     print(f"bot linked:   {bool(cfg['bot_token'] and cfg['chat_id'])}")
     print(f"hook installed: {installed}")
+    print(f"mode:         {cfg.get('mode')}")
     print(f"wait_seconds: {cfg['wait_seconds']}")
     print(f"summary_mode: {cfg['summary_mode']}")
     print(f"config:       {CONFIG_PATH}")
@@ -630,7 +670,7 @@ def main() -> int:
             pass
     cmd = sys.argv[1] if len(sys.argv) > 1 else "help"
     if cmd == "hook":
-        return run_hook()
+        return run_hook(rewake="--rewake" in sys.argv[2:])
     if cmd == "setup":
         return cmd_setup()
     if cmd == "install":
