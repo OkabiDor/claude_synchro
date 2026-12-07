@@ -54,14 +54,16 @@ class HookHarness(unittest.TestCase):
         return self.fake
 
     def run_hook(self, message="I changed the star icon to blue.", api=None, extra_env=None,
-                 cwd_name="demo-project", timeout=60, rewake=False, session=None):
+                 cwd_name="demo-project", timeout=60, rewake=False, session=None,
+                 prompt_hook=True):
         env = dict(os.environ, CLAUDE_SYNCHRO_HOME=str(self.home), PYTHONIOENCODING="utf-8")
         env.pop("CLAUDE_SYNCHRO_CHILD", None)
         env["CLAUDE_SYNCHRO_API"] = api or (self.fake.url if self.fake else "http://127.0.0.1:9")
         env.update(extra_env or {})
         payload = {"session_id": session or f"sess-{cwd_name}", "cwd": f"/work/{cwd_name}",
                    "hook_event_name": "Stop", "last_assistant_message": message}
-        args = [sys.executable, str(ROOT / "synchro.py"), "hook"] + (["--rewake"] if rewake else [])
+        args = ([sys.executable, str(ROOT / "synchro.py"), "hook"]
+                + (["--rewake"] if rewake else []) + (["--prompt-hook"] if prompt_hook else []))
         r = subprocess.run(args, input=json.dumps(payload).encode(), capture_output=True,
                            env=env, timeout=timeout)
         out = r.stdout.decode("utf-8")
@@ -647,12 +649,48 @@ class TestSmartDelivery(HookHarness):
         self.assertEqual(self.run_smart_hook()[0], 2)
         self.assertEqual(self.channel(), "phone")
 
+    def wait_for_hold(self):
+        deadline = time.time() + 20
+        while not list((self.home / "holding").glob("*.json")):
+            self.assertLess(time.time(), deadline, "the hook never started holding")
+            time.sleep(0.05)
+
+    def test_answering_in_terminal_while_summary_is_built_drops_it(self):
+        # channel=phone skips the delay; typing while the summary is being made
+        # (claude -p can take a while) must still keep it off the phone.
+        self.configure(notify_when="smart", summary_mode="claude")
+        fake = self.start_fake([private_msg(OWNER, "go")])
+        self.set_channel("phone")
+        bin_dir = self.home / "bin"
+        bin_dir.mkdir()
+        slow = bin_dir / "slow_claude.py"
+        slow.write_text("import sys, time\nsys.stdin.read()\ntime.sleep(4)\nprint('sum')\n",
+                        encoding="utf-8")
+        if os.name == "nt":
+            (bin_dir / "claude.bat").write_text(f'@"{sys.executable}" "{slow}" %*\r\n',
+                                                encoding="utf-8")
+        else:
+            (bin_dir / "claude").write_text(f'#!/bin/sh\nexec "{sys.executable}" "{slow}"\n',
+                                            encoding="utf-8")
+            (bin_dir / "claude").chmod(0o755)
+        env = {**self.env(), "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", "")}
+        import threading
+        res = {}
+        t = threading.Thread(target=lambda: res.__setitem__(
+            "r", self.run_hook(rewake=True, extra_env=env, session="s")))
+        t.start()
+        self.wait_for_hold()
+        self.assertEqual(self.run_prompt(), (0, ""))
+        t.join(30)
+        self.assertEqual(res["r"][0], 0)
+        self.assertEqual(fake.sent, [])
+
     def test_answering_in_terminal_during_delay_cancels_summary(self):
         self.configure(notify_when="smart", delay_minutes=0.5)
         fake = self.start_fake([private_msg(OWNER, "go")])
         res = {}
         t = self._start(res, "first")
-        time.sleep(2)
+        self.wait_for_hold()
         self.assertEqual(self.run_prompt(), (0, ""))
         t.join(30)
         self.assertEqual(res["first"][0], 0)
@@ -671,6 +709,44 @@ class TestSmartDelivery(HookHarness):
         self.set_presence(idle=1, locked=False)
         self.assertEqual(self.run_smart_hook()[0], 2)
         self.assertTrue(self.summaries()[0]["disable_notification"])
+
+    def test_silent_summary_buzzes_once_you_leave_the_pc(self):
+        self.configure(notify_when="smart", delay_minutes=0.05, wait_seconds=20)
+        fake = self.start_fake([])
+        self.set_presence(idle=1, locked=False)
+        res = {}
+        t = self._start(res, "first")
+        while not fake.sent:
+            time.sleep(0.05)
+        self.assertTrue(fake.sent[0]["disable_notification"])
+        time.sleep(1.5)
+        self.assertEqual(len(fake.sent), 1, "no reminder while you're at the PC")
+        self.set_presence(idle=999, locked=False)
+        deadline = time.time() + 10
+        while len(fake.sent) < 2 and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(len(fake.sent), 2)
+        ping = fake.sent[1]
+        self.assertNotIn("disable_notification", ping)
+        self.assertEqual(ping["reply_parameters"]["message_id"], fake.sent[0]["message_id"])
+        time.sleep(2)
+        self.assertEqual(len(fake.sent), 2, "the reminder is sent only once")
+        fake.add_update(fake._fill(private_msg(OWNER, "go", reply_to=fake.sent[0]["message_id"]),
+                                   fake.sent[0]["message_id"]))
+        t.join(30)
+        self.assertEqual(res["first"][0], 2)
+
+    def test_old_install_without_prompt_hook_ignores_phone_channel(self):
+        # Without the prompt hook the channel could never switch back to "pc".
+        self.configure(notify_when="smart", delay_minutes=0.05)
+        self.start_fake([private_msg(OWNER, "go")])
+        self.set_channel("phone")
+        self.set_presence(idle=1, locked=False)
+        self.assertEqual(self.run_hook(rewake=True, extra_env=self.env(),
+                                       prompt_hook=False)[0], 2)
+        self.assertTrue(self.summaries()[0]["disable_notification"], "was not held")
+        self.assertIn("holding the summary", self.log_text())
+        self.assertIn("install` again", self.log_text())
 
     def test_locked_pc_sends_at_once(self):
         self.configure(notify_when="smart", delay_minutes=10)
@@ -788,7 +864,7 @@ class TestInstall(unittest.TestCase):
                 ours = next(h for g in data["hooks"]["Stop"] for h in g["hooks"]
                             if "synchro.py" in h["command"])
                 self.assertTrue(ours["asyncRewake"])  # background mode is the default
-                self.assertTrue(ours["command"].endswith("hook --rewake"))
+                self.assertTrue(ours["command"].endswith("hook --rewake --prompt-hook"))
                 self.assertIn("echo other", cmds)
                 prompt = [h["command"] for g in data["hooks"]["UserPromptSubmit"]
                           for h in g["hooks"]]
