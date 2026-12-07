@@ -90,6 +90,8 @@ python synchro.py uninstall    remove the hook (a backup of settings.json is kep
 | `summary_mode` | `auto` | `raw` sends Claude's last message, trimmed. `claude` always summarizes it with `claude -p --model haiku`. `auto` summarizes only messages longer than 600 characters. |
 | `summary_max_chars` | 1200 | maximum length of a notification |
 | `stop_words` | stop, done, … | replies that end the loop |
+| `notify_when` | `away` | `away`: while you're at the PC nothing is sent. The summary waits and goes out once the PC is locked or you've had no mouse/keyboard input for `idle_minutes`. If Claude finishes again first (you kept working in the terminal), the old summary is dropped. Windows only; elsewhere every summary is sent. `always`: send every summary right away. |
+| `idle_minutes` | 5 | how long without input counts as away |
 | `topics` | `true` | use one topic per project when the bot has Threaded Mode on. `false` keeps everything in one chat. |
 
 The log is in `~/.claude-synchro/synchro.log`.

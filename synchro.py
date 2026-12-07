@@ -40,7 +40,7 @@ from pathlib import Path
 def set_home(path) -> None:
     """Point all local state at `path` (default ~/.claude-synchro)."""
     global HOME_DIR, CONFIG_PATH, STATE_PATH, INBOX_PATH, PENDING_DIR, CLAIMED_DIR, POLL_LOCK, \
-        TOPICS_PATH
+        TOPICS_PATH, HOLD_DIR
     HOME_DIR = Path(path)
     CONFIG_PATH = HOME_DIR / "config.json"   # bot token + your chat id (secret)
     STATE_PATH = HOME_DIR / "state.json"     # Telegram update offset
@@ -49,6 +49,7 @@ def set_home(path) -> None:
     CLAIMED_DIR = HOME_DIR / "claimed"       # one file per update already taken
     POLL_LOCK = HOME_DIR / "poll.lock"
     TOPICS_PATH = HOME_DIR / "topics.json"   # project folder -> Telegram topic id
+    HOLD_DIR = HOME_DIR / "holding"          # summaries held back while you're at the PC
 
 
 set_home(os.environ.get("CLAUDE_SYNCHRO_HOME", Path.home() / ".claude-synchro"))
@@ -69,6 +70,12 @@ DEFAULT_CONFIG = {
     # One Telegram topic per project when the bot has topics turned on in BotFather;
     # otherwise everything goes to the one chat, each summary titled with its project.
     "topics": True,
+    # "away":   (background mode) hold the summary while you're at the PC; send it once
+    #           the PC is locked or you've been idle `idle_minutes`. If Claude finishes
+    #           again first (you kept working in the terminal), the old one is dropped.
+    # "always": send every summary right away.
+    "notify_when": "away",
+    "idle_minutes": 5,
     "stop_words": ["stop", "done", "/stop", "/done", "enough", "end", "ok stop"],
 }
 
@@ -361,7 +368,7 @@ def supersede_session(session_id: str) -> None:
     meanwhile and Claude has finished again): only the newest summary takes replies."""
     if not session_id:
         return
-    for p in PENDING_DIR.glob("*.json"):
+    for p in [*PENDING_DIR.glob("*.json"), *HOLD_DIR.glob("*.json")]:
         if load_json(p, {}).get("session_id") == session_id:
             p.unlink(missing_ok=True)
 
@@ -469,6 +476,76 @@ def send_summary(tg: Telegram, cfg: dict, text: str, key: str, name: str):
     return tg.send(cfg["chat_id"], text, buttons=True), None
 
 
+# ------------------------------------------------------------------------ presence
+
+def _windows_presence() -> tuple[float, bool]:
+    """(seconds since the last mouse/keyboard input, whether the PC is locked)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class LASTINPUTINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+    u32, k32 = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
+    info = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
+    idle = 0.0
+    if u32.GetLastInputInfo(ctypes.byref(info)):
+        k32.GetTickCount.restype = wintypes.DWORD
+        idle = ((k32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000.0
+    # While locked, the secure desktop has the input and it can't be switched to.
+    u32.OpenInputDesktop.restype = wintypes.HANDLE
+    desk = u32.OpenInputDesktop(0, False, 0x0100)  # DESKTOP_SWITCHDESKTOP
+    if not desk:
+        return idle, True
+    try:
+        locked = not u32.SwitchDesktop(wintypes.HANDLE(desk))
+    finally:
+        u32.CloseDesktop(wintypes.HANDLE(desk))
+    return idle, locked
+
+
+def user_away(cfg: dict) -> bool:
+    """True if the PC is locked or has had no input for `idle_minutes`. Where this
+    can't be told (not Windows, or the check fails) you count as away, so nothing
+    is ever withheld by mistake."""
+    fake = os.environ.get("CLAUDE_SYNCHRO_PRESENCE_FILE")  # tests only
+    try:
+        if fake:
+            d = load_json(Path(fake), {})
+            idle, locked = float(d.get("idle", 0)), bool(d.get("locked"))
+        elif os.name == "nt":
+            idle, locked = _windows_presence()
+        else:
+            return True
+    except Exception as e:
+        log(f"presence check failed: {e}")
+        return True
+    return locked or idle >= float(cfg.get("idle_minutes", 5)) * 60
+
+
+def hold_until_away(cfg: dict, session_id: str) -> bool:
+    """Wait while you're at the PC. False if this summary should not be sent: Claude
+    finished again in the same session meanwhile, or the wait ran out."""
+    if cfg.get("notify_when", "away") != "away" or user_away(cfg):
+        return True
+    supersede_session(session_id)
+    HOLD_DIR.mkdir(parents=True, exist_ok=True)
+    hold = HOLD_DIR / f"{os.getpid()}.json"
+    save_json(hold, {"session_id": session_id, "pid": os.getpid()})
+    log("you're at the PC: holding the summary until you're away")
+    deadline = time.time() + cfg["wait_seconds"]
+    try:
+        while time.time() < deadline:
+            if not hold.exists():
+                return False
+            if user_away(cfg):
+                return True
+            time.sleep(2)
+        return False
+    finally:
+        hold.unlink(missing_ok=True)
+
+
 # ------------------------------------------------------------------------- summary
 
 def last_assistant_text(hook: dict) -> str:
@@ -569,6 +646,9 @@ def run_hook(rewake: bool = False) -> int:
 
     try:
         tg = Telegram(cfg["bot_token"])
+        if rewake and not hold_until_away(cfg, hook.get("session_id") or ""):
+            log("summary dropped: Claude finished again first, or the wait ran out")
+            return 0
         summary = build_summary(hook, cfg)
         header = f"🤖 Claude finished — {project}" + (f" [{session}]" if session else "")
         footer = "\n\n↩️ Reply to give the next instruction, or tap Done."

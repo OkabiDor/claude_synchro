@@ -45,7 +45,7 @@ class HookHarness(unittest.TestCase):
 
     def configure(self, **overrides):
         cfg = {"bot_token": TOKEN, "chat_id": OWNER, "wait_seconds": self.wait_seconds,
-               "summary_mode": "raw", "enabled": True}
+               "summary_mode": "raw", "enabled": True, "notify_when": "always"}
         cfg.update(overrides)
         (self.home / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
 
@@ -584,6 +584,81 @@ class TestProjectTopics(HookHarness):
         t.join(30)
         self.assertEqual(res["r"][0], 0)
         self.assert_only_owner_contacted()
+
+
+class TestAwayOnly(HookHarness):
+    """notify_when=away: nothing reaches the phone while you're at the PC."""
+
+    def setUp(self):
+        super().setUp()
+        self.presence = self.home / "presence.json"
+        self.set_presence(idle=0, locked=False)
+
+    def set_presence(self, idle, locked):
+        self.presence.write_text(json.dumps({"idle": idle, "locked": locked}), encoding="utf-8")
+
+    def run_away_hook(self, **kw):
+        return self.run_hook(rewake=True,
+                             extra_env={"CLAUDE_SYNCHRO_PRESENCE_FILE": str(self.presence)}, **kw)
+
+    def _start(self, results, name, session="s"):
+        import threading
+        t = threading.Thread(target=lambda: results.__setitem__(
+            name, self.run_away_hook(message=name, session=session)))
+        t.start()
+        return t
+
+    def test_sent_at_once_when_already_idle(self):
+        self.configure(notify_when="away", idle_minutes=5)
+        self.set_presence(idle=301, locked=False)
+        self.start_fake([private_msg(OWNER, "go")])
+        self.assertEqual(self.run_away_hook()[0], 2)
+
+    def test_held_while_active_then_sent_when_locked(self):
+        self.configure(notify_when="away", idle_minutes=5, wait_seconds=30)
+        fake = self.start_fake([private_msg(OWNER, "go")])
+        res = {}
+        t = self._start(res, "first")
+        time.sleep(3)
+        self.assertEqual(fake.sent, [], "sent while the user was at the PC")
+        self.set_presence(idle=0, locked=True)
+        t.join(30)
+        self.assertEqual(res["first"][0], 2)
+        self.assertEqual(len([s for s in fake.sent if s.get("reply_markup")]), 1)
+
+    def test_held_until_idle_long_enough(self):
+        self.configure(notify_when="away", idle_minutes=5, wait_seconds=30)
+        fake = self.start_fake([private_msg(OWNER, "go")])
+        res = {}
+        t = self._start(res, "first")
+        self.set_presence(idle=200, locked=False)
+        time.sleep(3)
+        self.assertEqual(fake.sent, [])
+        self.set_presence(idle=300, locked=False)
+        t.join(30)
+        self.assertEqual(res["first"][0], 2)
+
+    def test_held_summary_dropped_when_claude_finishes_again(self):
+        # You kept working in the terminal: the old summary must never be sent.
+        self.configure(notify_when="away", idle_minutes=5, wait_seconds=30)
+        fake = self.start_fake([private_msg(OWNER, "go")])
+        res = {}
+        old = self._start(res, "old summary")
+        time.sleep(2)
+        new = self._start(res, "new summary")
+        old.join(30)
+        self.assertEqual(res["old summary"][0], 0)
+        self.set_presence(idle=0, locked=True)
+        new.join(30)
+        texts = [s["text"] for s in fake.sent if s.get("reply_markup")]
+        self.assertEqual(len(texts), 1)
+        self.assertIn("new summary", texts[0])
+
+    def test_held_summary_times_out_quietly(self):
+        self.configure(notify_when="away", idle_minutes=5, wait_seconds=3)
+        fake = self.start_fake([])
+        self.assertEqual(self.run_away_hook()[0], 0)
+        self.assertEqual(fake.sent, [])
 
 
 class TestInstall(unittest.TestCase):
