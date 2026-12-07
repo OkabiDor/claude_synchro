@@ -1,0 +1,651 @@
+#!/usr/bin/env python3
+"""
+claude_synchro - remote control loop for Claude Code via Telegram.
+
+When Claude Code finishes a response, a Stop hook runs `synchro.py hook`:
+  1. it builds a short summary of what Claude just did,
+  2. sends it to your Telegram bot (so it shows up on every device: phone, desktop, web),
+  3. waits for your reply,
+  4. hands the reply back to Claude as its next instruction (Claude keeps working),
+     or lets Claude stop if you reply "stop" / tap Done / nobody answers in time.
+
+Commands:
+  python synchro.py setup       connect a Telegram bot (one time)
+  python synchro.py install     add the Stop hook to ~/.claude/settings.json
+  python synchro.py uninstall   remove the Stop hook
+  python synchro.py on | off    pause / resume without uninstalling
+  python synchro.py status      show configuration
+  python synchro.py test        send a test notification and wait for a reply
+  python synchro.py hook        (called by Claude Code, reads hook JSON on stdin)
+
+Only the Python standard library is used.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+
+def set_home(path) -> None:
+    """Point all local state at `path` (default ~/.claude-synchro)."""
+    global HOME_DIR, CONFIG_PATH, STATE_PATH, INBOX_PATH, PENDING_DIR, CLAIMED_DIR, POLL_LOCK
+    HOME_DIR = Path(path)
+    CONFIG_PATH = HOME_DIR / "config.json"   # bot token + your chat id (secret)
+    STATE_PATH = HOME_DIR / "state.json"     # Telegram update offset
+    INBOX_PATH = HOME_DIR / "inbox.jsonl"    # updates shared between concurrent sessions
+    PENDING_DIR = HOME_DIR / "pending"       # one file per session currently waiting
+    CLAIMED_DIR = HOME_DIR / "claimed"       # one file per update already taken
+    POLL_LOCK = HOME_DIR / "poll.lock"
+
+
+set_home(os.environ.get("CLAUDE_SYNCHRO_HOME", Path.home() / ".claude-synchro"))
+SETTINGS_PATH = Path.home() / ".claude" / "settings.json"
+SCRIPT_PATH = Path(__file__).resolve()
+
+DEFAULT_CONFIG = {
+    "enabled": True,
+    "bot_token": "",
+    "chat_id": None,
+    "wait_seconds": 1800,          # how long to wait for a reply before letting Claude stop
+    "summary_mode": "auto",       # "auto" | "claude" | "raw"
+    "summary_max_chars": 1200,
+    "stop_words": ["stop", "done", "/stop", "/done", "enough", "end", "ok stop"],
+}
+
+DONE_CB = "__synchro_done__"
+CONTINUE_CB = "__synchro_continue__"
+
+
+# --------------------------------------------------------------------------- utils
+
+TOKEN_RE = re.compile(r"\d{5,}:[A-Za-z0-9_-]{30,}")
+
+
+def redact(text: str) -> str:
+    """Remove anything that looks like a Telegram bot token."""
+    return TOKEN_RE.sub("<redacted-token>", str(text))
+
+
+def ensure_private_dir() -> None:
+    HOME_DIR.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":  # on Windows the home folder is already private to the user
+        os.chmod(HOME_DIR, 0o700)
+
+
+def log(msg: str) -> None:
+    ensure_private_dir()
+    with open(HOME_DIR / "synchro.log", "a", encoding="utf-8") as f:
+        f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{os.getpid()}] {redact(msg)}\n")
+
+
+def load_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return default
+
+
+def save_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def load_config() -> dict:
+    cfg = dict(DEFAULT_CONFIG)
+    cfg.update(load_json(CONFIG_PATH, {}))
+    return cfg
+
+
+# ------------------------------------------------------------------------ telegram
+
+TELEGRAM_API = "https://api.telegram.org"
+
+
+def allowed_api(url: str) -> bool:
+    """The bot token may only ever be sent to Telegram (or a local test server)."""
+    if url == TELEGRAM_API:
+        return True
+    p = urllib.parse.urlparse(url)
+    return p.scheme == "http" and p.hostname in ("127.0.0.1", "localhost") and not p.path.strip("/")
+
+
+class Telegram:
+    def __init__(self, token: str):
+        api = os.environ.get("CLAUDE_SYNCHRO_API", TELEGRAM_API)
+        if not allowed_api(api):
+            raise RuntimeError("CLAUDE_SYNCHRO_API must be Telegram or a localhost test server")
+        self.base = f"{api}/bot{token}/"
+
+    def call(self, method: str, timeout: float = 30, **params):
+        data = json.dumps({k: v for k, v in params.items() if v is not None}).encode()
+        req = urllib.request.Request(self.base + method, data=data,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            try:
+                body = json.loads(e.read().decode("utf-8") or "{}")
+            except ValueError:
+                body = {"description": f"HTTP {e.code}"}
+        except Exception as e:
+            raise RuntimeError(redact(f"Telegram {method} failed: {e}")) from None
+        if not body.get("ok"):
+            raise RuntimeError(redact(f"Telegram {method} failed: "
+                                      f"{body.get('description', 'error')}"))
+        return body["result"]
+
+    def send(self, chat_id, text: str, buttons: bool = False, reply_to: int | None = None):
+        markup = None
+        if buttons:
+            markup = {"inline_keyboard": [[
+                {"text": "▶️ Continue", "callback_data": CONTINUE_CB},
+                {"text": "✅ Done", "callback_data": DONE_CB},
+            ]]}
+        return self.call("sendMessage", chat_id=chat_id, text=text[:4000],
+                         reply_markup=markup,
+                         reply_parameters={"message_id": reply_to} if reply_to else None)
+
+
+# ----------------------------------------------------------- shared update polling
+# Several Claude Code sessions may be waiting at once. Only one process talks to
+# Telegram's getUpdates at a time (poll.lock); every update it receives is appended
+# to inbox.jsonl, and each waiting session picks the ones addressed to it.
+
+def try_lock() -> bool:
+    try:
+        fd = os.open(POLL_LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.write(fd, str(os.getpid()).encode())
+        os.close(fd)
+        return True
+    except FileExistsError:
+        try:
+            if time.time() - POLL_LOCK.stat().st_mtime > 90:  # stale lock
+                POLL_LOCK.unlink(missing_ok=True)
+        except FileNotFoundError:
+            pass
+        return False
+
+
+def poll_once(tg: Telegram, long_poll: int = 20) -> None:
+    if not try_lock():
+        time.sleep(1.5)
+        return
+    try:
+        state = load_json(STATE_PATH, {})
+        if time.time() - state.get("pruned", 0) > 3600:
+            prune_inbox()
+            state["pruned"] = time.time()
+            save_json(STATE_PATH, state)
+        updates = _get_updates(tg, state.get("offset"), long_poll)
+        if updates:
+            now = time.time()
+            with open(INBOX_PATH, "a", encoding="utf-8") as f:
+                for u in updates:
+                    u["_received"] = now
+                    f.write(json.dumps(u, ensure_ascii=False) + "\n")
+            state["offset"] = updates[-1]["update_id"] + 1
+            save_json(STATE_PATH, state)
+    except Exception as e:  # network hiccup: back off a little
+        log(f"poll error: {e}")
+        time.sleep(3)
+    finally:
+        POLL_LOCK.unlink(missing_ok=True)
+
+
+def _get_updates(tg: Telegram, offset, long_poll: int):
+    params = {"allowed_updates": ["message", "callback_query"], "timeout": long_poll}
+    if offset is not None:
+        params["offset"] = offset
+    data = json.dumps(params).encode()
+    req = urllib.request.Request(tg.base + "getUpdates", data=data,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=long_poll + 15) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        raise RuntimeError(redact(f"getUpdates failed: {e}")) from None
+    if not body.get("ok"):
+        raise RuntimeError(redact(str(body.get("description"))))
+    return body["result"]
+
+
+def read_inbox() -> list[dict]:
+    out = []
+    try:
+        with open(INBOX_PATH, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    out.append(json.loads(line))
+                except json.JSONDecodeError:
+                    pass
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def prune_inbox() -> None:
+    """Drop inbox entries older than a day (best effort)."""
+    items = read_inbox()
+    cutoff = time.time() - 86400
+    keep = [u for u in items if u.get("_received", 0) >= cutoff]
+    if len(keep) != len(items):
+        with open(INBOX_PATH, "w", encoding="utf-8") as f:
+            for u in keep:
+                f.write(json.dumps(u, ensure_ascii=False) + "\n")
+    for p in CLAIMED_DIR.glob("*"):
+        try:
+            if p.stat().st_mtime < cutoff:
+                p.unlink()
+        except OSError:
+            pass
+
+
+def is_owner(chat: dict | None, sender: dict | None, owner_chat_id) -> bool:
+    """True only for a private chat with the owner, sent by the owner.
+
+    Strangers who find the bot, groups the bot is added to, channels and
+    messages without a sender are all rejected.
+    """
+    if owner_chat_id in (None, "") or not chat or not sender:
+        return False
+    if chat.get("type") != "private" or sender.get("is_bot"):
+        return False
+    return str(chat.get("id")) == str(owner_chat_id) == str(sender.get("id"))
+
+
+def claim(update_id: int) -> bool:
+    CLAIMED_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.close(os.open(CLAIMED_DIR / str(update_id), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        return True
+    except FileExistsError:
+        return False
+
+
+def newest_pending_msg_id() -> int | None:
+    best = None
+    for p in PENDING_DIR.glob("*.json"):
+        d = load_json(p, {})
+        if d and (best is None or d.get("sent_at", 0) > best.get("sent_at", 0)):
+            best = d
+    return best.get("message_id") if best else None
+
+
+def wait_for_reply(tg: Telegram, cfg: dict, message_id: int, sent_at: float) -> str | None:
+    """Return the reply text, DONE_CB, or None on timeout."""
+    chat_id = cfg["chat_id"]
+    deadline = time.time() + cfg["wait_seconds"]
+    pending_file = PENDING_DIR / f"{os.getpid()}-{message_id}.json"
+    save_json(pending_file, {"message_id": message_id, "sent_at": sent_at, "pid": os.getpid()})
+    try:
+        while time.time() < deadline:
+            for u in read_inbox():
+                if u.get("_received", 0) < sent_at - 1:
+                    continue
+                uid = u["update_id"]
+                cq = u.get("callback_query")
+                if cq:
+                    m = cq.get("message") or {}
+                    if not is_owner(m.get("chat"), cq.get("from"), chat_id):
+                        continue
+                    if m.get("message_id") != message_id or not claim(uid):
+                        continue
+                    try:
+                        tg.call("answerCallbackQuery", callback_query_id=cq["id"])
+                    except Exception:
+                        pass
+                    return cq.get("data")
+                msg = u.get("message")
+                if not msg or not is_owner(msg.get("chat"), msg.get("from"), chat_id):
+                    continue
+                if msg.get("date", 0) < int(sent_at) - 1:  # written before we asked
+                    continue
+                text = (msg.get("text") or msg.get("caption") or "").strip()
+                if not text:
+                    continue
+                reply_to = (msg.get("reply_to_message") or {}).get("message_id")
+                # A Telegram "reply" goes to the session it replies to; a plain
+                # message goes to the most recently notified waiting session.
+                target = reply_to if reply_to else newest_pending_msg_id()
+                if target != message_id or not claim(uid):
+                    continue
+                return text
+            poll_once(tg)
+        return None
+    finally:
+        pending_file.unlink(missing_ok=True)
+
+
+# ------------------------------------------------------------------------- summary
+
+def last_assistant_text(hook: dict) -> str:
+    text = hook.get("last_assistant_message")
+    if isinstance(text, str) and text.strip():
+        return text.strip()
+    path = hook.get("transcript_path")
+    if not path:
+        return ""
+    # Fallback: read the transcript and take the last assistant text block(s).
+    for _ in range(3):  # the transcript may still be flushing
+        try:
+            lines = Path(path).read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return ""
+        for line in reversed(lines):
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if entry.get("type") != "assistant":
+                continue
+            content = (entry.get("message") or {}).get("content")
+            if isinstance(content, str) and content.strip():
+                return content.strip()
+            if isinstance(content, list):
+                parts = [c.get("text", "") for c in content if c.get("type") == "text"]
+                if any(p.strip() for p in parts):
+                    return "\n".join(parts).strip()
+        time.sleep(0.5)
+    return ""
+
+
+def clean_markdown(text: str) -> str:
+    text = re.sub(r"```.*?```", "[code]", text, flags=re.S)
+    text = re.sub(r"`([^`]*)`", r"\1", text)
+    text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
+    text = re.sub(r"^#+\s*", "", text, flags=re.M)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def truncate(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def summarize_with_claude(text: str) -> str | None:
+    exe = shutil.which("claude")
+    if not exe:
+        return None
+    prompt = ("Summarize this message from a coding assistant in 1-3 short sentences for a "
+              "phone notification. Say what was done and whether it needs anything from the "
+              "user. Plain text only, no preamble.\n\n---\n" + text[:20000])
+    env = dict(os.environ, CLAUDE_SYNCHRO_CHILD="1")  # our own hook must not fire inside
+    try:
+        r = subprocess.run([exe, "-p", "--model", "haiku"], input=prompt, capture_output=True,
+                           text=True, encoding="utf-8", timeout=90, env=env)
+        out = r.stdout.strip()
+        return out or None
+    except Exception as e:
+        log(f"claude summary failed: {e}")
+        return None
+
+
+def build_summary(hook: dict, cfg: dict) -> str:
+    raw = clean_markdown(last_assistant_text(hook)) or "(Claude finished without a text reply.)"
+    limit = cfg["summary_max_chars"]
+    mode = cfg["summary_mode"]
+    if mode == "claude" or (mode == "auto" and len(raw) > 600):
+        s = summarize_with_claude(raw)
+        if s:
+            return truncate(s, limit)
+    return truncate(raw, limit)
+
+
+# ------------------------------------------------------------------------- the hook
+
+def run_hook() -> int:
+    if os.environ.get("CLAUDE_SYNCHRO_CHILD"):
+        return 0
+    raw = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+    try:
+        hook = json.loads(raw or "{}")
+    except json.JSONDecodeError:
+        hook = {}
+    cfg = load_config()
+    if not cfg["enabled"] or not cfg["bot_token"] or not cfg["chat_id"]:
+        return 0
+
+    ensure_private_dir()
+    PENDING_DIR.mkdir(parents=True, exist_ok=True)
+    project = Path(hook.get("cwd") or os.getcwd()).name
+    session = (hook.get("session_id") or "")[:6]
+
+    try:
+        tg = Telegram(cfg["bot_token"])
+        summary = build_summary(hook, cfg)
+        header = f"🤖 Claude finished — {project}" + (f" [{session}]" if session else "")
+        footer = "\n\n↩️ Reply to give the next instruction, or tap Done."
+        sent_at = time.time()
+        msg = tg.send(cfg["chat_id"], f"{header}\n\n{summary}{footer}", buttons=True)
+        message_id = msg["message_id"]
+        log(f"sent summary for {project} (msg {message_id})")
+
+        reply = wait_for_reply(tg, cfg, message_id, sent_at)
+    except Exception as e:
+        log(f"hook error: {e}")
+        return 0  # never break Claude Code because of a notification problem
+
+    if reply is None:
+        _safe_send(tg, cfg, "⏱ No reply — Claude stopped. Continue at the computer.", message_id)
+        log("timeout")
+        return 0
+    if reply == DONE_CB or reply.lower().strip() in cfg["stop_words"]:
+        _safe_send(tg, cfg, "✅ OK, Claude is done.", message_id)
+        log("user ended the loop")
+        return 0
+    if reply == CONTINUE_CB:
+        reply = "Continue with the next step."
+
+    _safe_send(tg, cfg, "👍 Got it, Claude is working on it…", message_id)
+    log(f"forwarding reply: {reply[:80]!r}")
+    reason = (f"The user sent this instruction from their phone (via claude_synchro):\n\n"
+              f"{reply}\n\nCarry it out. Your final message should briefly say what you did, "
+              f"since it will be sent to the user's phone.")
+    sys.stdout.write(json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False))
+    sys.stdout.flush()
+    return 0
+
+
+def _safe_send(tg: Telegram, cfg: dict, text: str, reply_to: int | None = None) -> None:
+    try:
+        tg.send(cfg["chat_id"], text, reply_to=reply_to)
+    except Exception as e:
+        log(f"send failed: {e}")
+
+
+# --------------------------------------------------------------------- CLI commands
+
+def cmd_setup() -> int:
+    cfg = load_config()
+    print("1. In Telegram, open @BotFather, send /newbot and follow the steps.")
+    print("2. Paste the bot token it gives you here.\n")
+    token = input(f"Bot token{' [keep current]' if cfg['bot_token'] else ''}: ").strip() \
+        or cfg["bot_token"]
+    if not token:
+        print("No token given.")
+        return 1
+    tg = Telegram(token)
+    try:
+        me = tg.call("getMe")
+    except Exception as e:
+        print(f"That token did not work: {e}")
+        return 1
+    code = make_pairing_code()
+    print(f"\nConnected to @{me['username']}.")
+    print(f"3. Open https://t.me/{me['username']} on your phone and send it this code:\n")
+    print(f"      {code}\n")
+    print("   Only the chat that sends this exact code is linked. Waiting…")
+    # skip anything older than now
+    try:
+        old = tg.call("getUpdates", offset=-1, timeout=0)
+        offset = old[-1]["update_id"] + 1 if old else None
+    except Exception:
+        offset = None
+    chat_id = None
+    deadline = time.time() + 300
+    while time.time() < deadline and chat_id is None:
+        ups = _get_updates(tg, offset, 20)
+        for u in ups:
+            offset = u["update_id"] + 1
+            chat_id = pairing_chat(u, code)
+            if chat_id is not None:
+                break
+    if chat_id is None:
+        print("The code was not received within 5 minutes. Run setup again.")
+        return 1
+    if offset is not None:
+        _get_updates(tg, offset, 0)  # acknowledge
+        save_json(STATE_PATH, {"offset": offset})
+    cfg.update(bot_token=token, chat_id=chat_id, enabled=True)
+    save_json(CONFIG_PATH, cfg)
+    tg.send(chat_id, "✅ claude_synchro is connected. You'll get Claude's summaries here.")
+    print(f"\nSaved to {CONFIG_PATH}. Next: python \"{SCRIPT_PATH}\" install")
+    return 0
+
+
+def make_pairing_code() -> str:
+    import secrets
+    return "-".join(secrets.token_hex(2).upper() for _ in range(3))  # e.g. 3F9A-11C0-B7D2
+
+
+def pairing_chat(update: dict, code: str):
+    """The chat id if this update is the pairing code sent in a private chat."""
+    m = update.get("message") or {}
+    chat, sender = m.get("chat") or {}, m.get("from") or {}
+    if chat.get("type") != "private" or sender.get("is_bot") or not sender.get("id"):
+        return None
+    if str(chat.get("id")) != str(sender.get("id")):
+        return None
+    if (m.get("text") or "").strip().upper() != code.upper():
+        return None
+    return chat["id"]
+
+
+def hook_command() -> str:
+    py = Path(sys.executable).as_posix()
+    return f'"{py}" "{SCRIPT_PATH.as_posix()}" hook'
+
+
+def cmd_install() -> int:
+    settings = load_json(SETTINGS_PATH, {})
+    if SETTINGS_PATH.exists():
+        shutil.copy2(SETTINGS_PATH, SETTINGS_PATH.with_name("settings.json.synchro-backup"))
+    cfg = load_config()
+    stop = settings.setdefault("hooks", {}).setdefault("Stop", [])
+    for group in stop:
+        group["hooks"] = [h for h in group.get("hooks", [])
+                          if "synchro.py" not in h.get("command", "")]
+    stop[:] = [g for g in stop if g.get("hooks")]
+    stop.append({"hooks": [{"type": "command", "command": hook_command(),
+                            "timeout": int(cfg["wait_seconds"]) + 120}]})
+    save_json(SETTINGS_PATH, settings)
+    print(f"Stop hook installed in {SETTINGS_PATH}")
+    print("It applies to Claude Code sessions started from now on.")
+    return 0
+
+
+def cmd_uninstall() -> int:
+    settings = load_json(SETTINGS_PATH, {})
+    stop = settings.get("hooks", {}).get("Stop", [])
+    for group in stop:
+        group["hooks"] = [h for h in group.get("hooks", [])
+                          if "synchro.py" not in h.get("command", "")]
+    stop[:] = [g for g in stop if g.get("hooks")]
+    if not stop:
+        settings.get("hooks", {}).pop("Stop", None)
+    if "hooks" in settings and not settings["hooks"]:
+        settings.pop("hooks")
+    save_json(SETTINGS_PATH, settings)
+    print("Stop hook removed.")
+    return 0
+
+
+def cmd_toggle(on: bool) -> int:
+    cfg = load_config()
+    cfg["enabled"] = on
+    save_json(CONFIG_PATH, cfg)
+    print("claude_synchro is " + ("ON" if on else "OFF (paused)"))
+    return 0
+
+
+def cmd_status() -> int:
+    cfg = load_config()
+    settings = load_json(SETTINGS_PATH, {})
+    installed = any("synchro.py" in h.get("command", "")
+                    for g in settings.get("hooks", {}).get("Stop", []) for h in g.get("hooks", []))
+    print(f"enabled:      {cfg['enabled']}")
+    print(f"bot linked:   {bool(cfg['bot_token'] and cfg['chat_id'])}")
+    print(f"hook installed: {installed}")
+    print(f"wait_seconds: {cfg['wait_seconds']}")
+    print(f"summary_mode: {cfg['summary_mode']}")
+    print(f"config:       {CONFIG_PATH}")
+    return 0
+
+
+def cmd_test() -> int:
+    fake = {"cwd": os.getcwd(), "session_id": "test00",
+            "last_assistant_message": "This is a test from claude_synchro. "
+                                      "Reply with any text, or tap Done."}
+    cfg = load_config()
+    if not cfg["bot_token"] or not cfg["chat_id"]:
+        print("Run setup first.")
+        return 1
+    cfg["wait_seconds"] = 120
+    save_cfg = load_config()
+    try:
+        save_json(CONFIG_PATH, cfg)
+        sys.stdin = _StdinShim(json.dumps(fake))
+        print("Sent. Reply on your phone within 2 minutes…")
+        run_hook()
+        print()
+    finally:
+        save_json(CONFIG_PATH, save_cfg)
+    return 0
+
+
+class _StdinShim:
+    def __init__(self, s: str):
+        self.buffer = type("B", (), {"read": lambda _self: s.encode()})()
+
+
+def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "help"
+    if cmd == "hook":
+        return run_hook()
+    if cmd == "setup":
+        return cmd_setup()
+    if cmd == "install":
+        return cmd_install()
+    if cmd == "uninstall":
+        return cmd_uninstall()
+    if cmd in ("on", "off"):
+        return cmd_toggle(cmd == "on")
+    if cmd == "status":
+        return cmd_status()
+    if cmd == "test":
+        return cmd_test()
+    print(__doc__)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

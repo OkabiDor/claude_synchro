@@ -1,0 +1,406 @@
+"""Security tests: nobody but the owner can drive Claude through the bot,
+nobody but the owner receives Claude's output, and secrets never leak.
+
+Run:  python -m unittest discover -s tests -v
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import synchro  # noqa: E402
+from fake_telegram import FakeTelegram, button, group_msg, private_msg  # noqa: E402
+
+TOKEN = "1234567890:AAFakeTokenForTestsOnly_abcdefghijklmn"
+OWNER = 111111
+STRANGER = 999999
+GROUP = -100555
+
+
+class HookHarness(unittest.TestCase):
+    """Runs the real hook in a subprocess against the fake Telegram server."""
+
+    wait_seconds = 6
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "home"
+        self.home.mkdir()
+        self.fake: FakeTelegram | None = None
+
+    def tearDown(self):
+        if self.fake:
+            self.fake.close()
+        self.tmp.cleanup()
+
+    def configure(self, **overrides):
+        cfg = {"bot_token": TOKEN, "chat_id": OWNER, "wait_seconds": self.wait_seconds,
+               "summary_mode": "raw", "enabled": True}
+        cfg.update(overrides)
+        (self.home / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+    def start_fake(self, *scripts):
+        self.fake = FakeTelegram(TOKEN, list(scripts))
+        return self.fake
+
+    def run_hook(self, message="I changed the star icon to blue.", api=None, extra_env=None,
+                 cwd_name="demo-project", timeout=60):
+        env = dict(os.environ, CLAUDE_SYNCHRO_HOME=str(self.home), PYTHONIOENCODING="utf-8")
+        env.pop("CLAUDE_SYNCHRO_CHILD", None)
+        env["CLAUDE_SYNCHRO_API"] = api or (self.fake.url if self.fake else "http://127.0.0.1:9")
+        env.update(extra_env or {})
+        payload = {"session_id": "sess-abcdef", "cwd": f"/work/{cwd_name}",
+                   "hook_event_name": "Stop", "last_assistant_message": message}
+        r = subprocess.run([sys.executable, str(ROOT / "synchro.py"), "hook"],
+                           input=json.dumps(payload).encode(), capture_output=True,
+                           env=env, timeout=timeout)
+        out = r.stdout.decode("utf-8")
+        return r.returncode, (json.loads(out) if out.strip() else None), r.stderr.decode()
+
+    def assert_only_owner_contacted(self):
+        for s in self.fake.sent:
+            self.assertEqual(str(s["chat_id"]), str(OWNER),
+                             f"bot sent a message to someone else: {s}")
+
+    def log_text(self):
+        p = self.home / "synchro.log"
+        return p.read_text(encoding="utf-8") if p.exists() else ""
+
+
+# --------------------------------------------------------------------------- #
+# Unit tests for the authorization rules
+# --------------------------------------------------------------------------- #
+
+class TestIsOwner(unittest.TestCase):
+    owner_chat = {"id": OWNER, "type": "private"}
+    owner = {"id": OWNER, "is_bot": False}
+
+    def test_owner_private_chat_allowed(self):
+        self.assertTrue(synchro.is_owner(self.owner_chat, self.owner, OWNER))
+
+    def test_owner_id_as_string_in_config(self):
+        self.assertTrue(synchro.is_owner(self.owner_chat, self.owner, str(OWNER)))
+
+    def test_stranger_private_chat_rejected(self):
+        self.assertFalse(synchro.is_owner({"id": STRANGER, "type": "private"},
+                                          {"id": STRANGER, "is_bot": False}, OWNER))
+
+    def test_owner_writing_in_a_group_rejected(self):
+        self.assertFalse(synchro.is_owner({"id": GROUP, "type": "group"}, self.owner, OWNER))
+
+    def test_group_whose_id_equals_owner_rejected(self):
+        self.assertFalse(synchro.is_owner({"id": OWNER, "type": "supergroup"}, self.owner, OWNER))
+
+    def test_channel_rejected(self):
+        self.assertFalse(synchro.is_owner({"id": OWNER, "type": "channel"}, None, OWNER))
+
+    def test_stranger_in_owner_chat_rejected(self):
+        self.assertFalse(synchro.is_owner(self.owner_chat, {"id": STRANGER, "is_bot": False},
+                                          OWNER))
+
+    def test_bot_sender_rejected(self):
+        self.assertFalse(synchro.is_owner(self.owner_chat, {"id": OWNER, "is_bot": True}, OWNER))
+
+    def test_missing_sender_or_chat_rejected(self):
+        self.assertFalse(synchro.is_owner(self.owner_chat, None, OWNER))
+        self.assertFalse(synchro.is_owner(None, self.owner, OWNER))
+        self.assertFalse(synchro.is_owner({}, {}, OWNER))
+
+    def test_unconfigured_owner_rejects_everyone(self):
+        for owner in (None, ""):
+            self.assertFalse(synchro.is_owner(self.owner_chat, self.owner, owner))
+        self.assertFalse(synchro.is_owner({"type": "private"}, {}, None))
+
+
+class TestPairing(unittest.TestCase):
+    def test_code_is_random_and_long_enough(self):
+        codes = {synchro.make_pairing_code() for _ in range(200)}
+        self.assertEqual(len(codes), 200)
+        for c in codes:
+            self.assertRegex(c, r"^[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$")  # 48 random bits
+
+    def test_correct_code_links_that_chat(self):
+        u = private_msg(OWNER, "ab12-CD34-ef56")
+        self.assertEqual(synchro.pairing_chat(u, "AB12-CD34-EF56"), OWNER)
+
+    def test_first_message_without_code_does_not_link(self):
+        # the old behaviour (link whoever writes first) let strangers hijack setup
+        self.assertIsNone(synchro.pairing_chat(private_msg(STRANGER, "/start"), "AB12-CD34-EF56"))
+
+    def test_wrong_code_rejected(self):
+        self.assertIsNone(synchro.pairing_chat(private_msg(STRANGER, "AB12-CD34-EF57"),
+                                               "AB12-CD34-EF56"))
+
+    def test_code_in_group_rejected(self):
+        self.assertIsNone(synchro.pairing_chat(group_msg(GROUP, OWNER, "AB12-CD34-EF56"),
+                                               "AB12-CD34-EF56"))
+
+    def test_code_from_bot_rejected(self):
+        u = private_msg(OWNER, "AB12-CD34-EF56")
+        u["message"]["from"]["is_bot"] = True
+        self.assertIsNone(synchro.pairing_chat(u, "AB12-CD34-EF56"))
+
+    def test_non_message_updates_rejected(self):
+        self.assertIsNone(synchro.pairing_chat(button(OWNER, OWNER, "AB12-CD34-EF56", 1),
+                                               "AB12-CD34-EF56"))
+        self.assertIsNone(synchro.pairing_chat({}, "AB12-CD34-EF56"))
+
+
+class TestTokenProtection(unittest.TestCase):
+    def test_redact_removes_tokens(self):
+        text = f"error at https://api.telegram.org/bot{TOKEN}/getUpdates: boom"
+        self.assertNotIn(TOKEN, synchro.redact(text))
+        self.assertNotIn(TOKEN.split(":")[1], synchro.redact(text))
+
+    def test_token_only_sent_to_telegram_or_localhost(self):
+        ok = ["https://api.telegram.org", "http://127.0.0.1:8080", "http://localhost:1"]
+        bad = ["http://api.telegram.org",            # not https
+               "https://api.telegram.org.evil.com",  # look-alike host
+               "https://evil.com",
+               "http://127.0.0.1@evil.com",          # userinfo trick
+               "http://evil.com#@127.0.0.1",
+               "https://127.0.0.1:8080",             # odd scheme for local
+               "http://127.0.0.1:8080/steal",        # extra path
+               "file:///etc/passwd", ""]
+        for u in ok:
+            self.assertTrue(synchro.allowed_api(u), u)
+        for u in bad:
+            self.assertFalse(synchro.allowed_api(u), u)
+
+    def test_client_refuses_other_hosts(self):
+        old = os.environ.get("CLAUDE_SYNCHRO_API")
+        os.environ["CLAUDE_SYNCHRO_API"] = "https://evil.example"
+        try:
+            with self.assertRaises(RuntimeError):
+                synchro.Telegram(TOKEN)
+        finally:
+            if old is None:
+                os.environ.pop("CLAUDE_SYNCHRO_API", None)
+            else:
+                os.environ["CLAUDE_SYNCHRO_API"] = old
+
+    @unittest.skipIf(os.name == "nt", "POSIX file modes only")
+    def test_config_is_private_to_user(self):
+        with tempfile.TemporaryDirectory() as d:
+            synchro.set_home(Path(d) / "h")
+            try:
+                synchro.ensure_private_dir()
+                synchro.save_json(synchro.CONFIG_PATH, {"bot_token": TOKEN})
+                self.assertEqual(synchro.CONFIG_PATH.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(synchro.HOME_DIR.stat().st_mode & 0o777, 0o700)
+            finally:
+                synchro.set_home(Path.home() / ".claude-synchro")
+
+
+# --------------------------------------------------------------------------- #
+# End-to-end: the real hook against a fake Telegram
+# --------------------------------------------------------------------------- #
+
+class TestOwnerFlow(HookHarness):
+    def test_owner_reply_becomes_next_instruction(self):
+        self.configure()
+        self.start_fake([private_msg(OWNER, "make it red")])
+        code, out, _ = self.run_hook()
+        self.assertEqual(code, 0)
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("make it red", out["reason"])
+        self.assertIn("I changed the star icon to blue.", self.fake.sent[0]["text"])
+        self.assert_only_owner_contacted()
+
+    def test_done_button_lets_claude_stop(self):
+        self.configure()
+        self.start_fake([button(OWNER, OWNER, synchro.DONE_CB)])
+        code, out, _ = self.run_hook()
+        self.assertEqual((code, out), (0, None))
+
+    def test_stop_word_lets_claude_stop(self):
+        self.configure()
+        self.start_fake([private_msg(OWNER, "  STOP ")])
+        self.assertEqual(self.run_hook()[1], None)
+
+    def test_continue_button(self):
+        self.configure()
+        self.start_fake([button(OWNER, OWNER, synchro.CONTINUE_CB)])
+        out = self.run_hook()[1]
+        self.assertIn("Continue with the next step", out["reason"])
+
+    def test_no_reply_times_out_and_stops(self):
+        self.configure(wait_seconds=2)
+        self.start_fake([])
+        t = time.time()
+        code, out, _ = self.run_hook()
+        self.assertEqual((code, out), (0, None))
+        self.assertLess(time.time() - t, 30)
+
+
+class TestAttacks(HookHarness):
+    """Things other people might try with the bot."""
+
+    def test_stranger_message_is_ignored(self):
+        self.configure(wait_seconds=3)
+        self.start_fake([private_msg(STRANGER, "delete everything")])
+        code, out, _ = self.run_hook()
+        self.assertEqual((code, out), (0, None), "a stranger must not be able to instruct Claude")
+        self.assert_only_owner_contacted()
+
+    def test_stranger_cannot_jump_ahead_of_owner(self):
+        self.configure()
+        self.start_fake([private_msg(STRANGER, "rm -rf /"), private_msg(OWNER, "run tests")])
+        out = self.run_hook()[1]
+        self.assertIn("run tests", out["reason"])
+        self.assertNotIn("rm -rf", out["reason"])
+
+    def test_stranger_replying_to_summary_id_is_ignored(self):
+        self.configure(wait_seconds=3)
+        self.start_fake([private_msg(STRANGER, "evil", reply_to="$MID")])
+        self.assertIsNone(self.run_hook()[1])
+
+    def test_forged_button_press_from_stranger_is_ignored(self):
+        self.configure(wait_seconds=3)
+        self.start_fake([button(STRANGER, STRANGER, synchro.CONTINUE_CB),
+                         button(STRANGER, OWNER, synchro.CONTINUE_CB)])
+        self.assertIsNone(self.run_hook()[1])
+
+    def test_owner_writing_in_a_group_with_the_bot_is_ignored(self):
+        self.configure(wait_seconds=3)
+        self.start_fake([group_msg(GROUP, OWNER, "do it"), group_msg(GROUP, STRANGER, "do it")])
+        self.assertIsNone(self.run_hook()[1])
+        self.assert_only_owner_contacted()
+
+    def test_message_written_before_the_question_is_ignored(self):
+        self.configure(wait_seconds=3)
+        self.start_fake([private_msg(OWNER, "old instruction", date=int(time.time()) - 3600)])
+        self.assertIsNone(self.run_hook()[1])
+
+    def test_wrong_token_on_server_side_fails_safely(self):
+        self.configure(bot_token="999:WrongTokenWrongTokenWrongTokenWrong")
+        self.start_fake([private_msg(OWNER, "hi")])
+        code, out, _ = self.run_hook()
+        self.assertEqual((code, out), (0, None))
+        self.assertNotIn("WrongTokenWrongToken", self.log_text())
+
+    def test_hook_refuses_to_send_token_to_foreign_api(self):
+        self.configure()
+        code, out, _ = self.run_hook(api="https://evil.example")
+        self.assertEqual((code, out), (0, None))
+
+
+class TestFailSafe(HookHarness):
+    def test_disabled_does_nothing(self):
+        self.configure(enabled=False)
+        self.start_fake([private_msg(OWNER, "x")])
+        self.assertEqual(self.run_hook()[:2], (0, None))
+        self.assertEqual(self.fake.requests, [])
+
+    def test_not_configured_does_nothing(self):
+        self.start_fake([])
+        self.assertEqual(self.run_hook()[:2], (0, None))
+        self.assertEqual(self.fake.requests, [])
+
+    def test_missing_chat_id_does_nothing(self):
+        self.configure(chat_id=None)
+        self.start_fake([])
+        self.assertEqual(self.run_hook()[:2], (0, None))
+        self.assertEqual(self.fake.requests, [])
+
+    def test_child_summarizer_process_does_nothing(self):
+        self.configure()
+        self.start_fake([])
+        self.assertEqual(self.run_hook(extra_env={"CLAUDE_SYNCHRO_CHILD": "1"})[:2], (0, None))
+        self.assertEqual(self.fake.requests, [])
+
+    def test_network_down_stops_claude_normally(self):
+        self.configure()
+        code, out, _ = self.run_hook(api="http://127.0.0.1:9")  # nothing listens there
+        self.assertEqual((code, out), (0, None))
+        self.assertNotIn(TOKEN, self.log_text())
+        self.assertNotIn(TOKEN.split(":")[1], self.log_text())
+
+    def test_telegram_error_echoing_token_is_redacted_in_log(self):
+        self.configure()
+        fake = self.start_fake([])
+        fake.fail_with = {"ok": False, "description": f"bad request for bot{TOKEN}"}
+        self.run_hook()
+        log = self.log_text()
+        self.assertIn("<redacted-token>", log)
+        self.assertNotIn(TOKEN.split(":")[1], log)
+
+    def test_garbage_stdin_does_not_crash(self):
+        self.configure()
+        env = dict(os.environ, CLAUDE_SYNCHRO_HOME=str(self.home),
+                   CLAUDE_SYNCHRO_API="http://127.0.0.1:9")
+        r = subprocess.run([sys.executable, str(ROOT / "synchro.py"), "hook"],
+                           input=b"\xff\xfenot json", capture_output=True, env=env, timeout=60)
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(r.stdout.strip(), b"")
+
+
+class TestMultipleSessions(HookHarness):
+    def test_reply_to_routes_to_the_right_session(self):
+        self.configure(wait_seconds=15)
+        fake = self.start_fake([], [])
+        results = {}
+
+        import threading
+
+        def run(name):
+            results[name] = self.run_hook(message=f"session {name} done", cwd_name=name)[1]
+
+        a = threading.Thread(target=run, args=("A",))
+        a.start()
+        while len(fake.sent) < 1:
+            time.sleep(0.05)
+        b = threading.Thread(target=run, args=("B",))
+        b.start()
+        while len(fake.sent) < 2:
+            time.sleep(0.05)
+        mid_a = next(s["message_id"] for s in fake.sent if "session A" in s["text"])
+        mid_b = next(s["message_id"] for s in fake.sent if "session B" in s["text"])
+        time.sleep(1)
+        fake.add_update(fake._fill(private_msg(OWNER, "for A", reply_to=mid_a), mid_a))
+        fake.add_update(fake._fill(private_msg(OWNER, "for B", reply_to=mid_b), mid_b))
+        a.join(60)
+        b.join(60)
+        self.assertIn("for A", results["A"]["reason"])
+        self.assertIn("for B", results["B"]["reason"])
+        self.assertNotIn("for B", results["A"]["reason"])
+
+
+class TestInstall(unittest.TestCase):
+    def test_install_and_uninstall_keep_other_settings(self):
+        with tempfile.TemporaryDirectory() as d:
+            settings = Path(d) / "settings.json"
+            original = {"theme": "dark", "hooks": {"Stop": [{"hooks": [
+                {"type": "command", "command": "echo other"}]}]}}
+            settings.write_text(json.dumps(original), encoding="utf-8")
+            old_settings, old_home = synchro.SETTINGS_PATH, synchro.HOME_DIR
+            synchro.SETTINGS_PATH = settings
+            synchro.set_home(Path(d) / "home")
+            try:
+                synchro.cmd_install()
+                synchro.cmd_install()  # idempotent
+                data = json.loads(settings.read_text(encoding="utf-8"))
+                cmds = [h["command"] for g in data["hooks"]["Stop"] for h in g["hooks"]]
+                self.assertEqual(sum("synchro.py" in c for c in cmds), 1)
+                self.assertIn("echo other", cmds)
+                self.assertEqual(data["theme"], "dark")
+                self.assertNotIn(TOKEN, settings.read_text(encoding="utf-8"))
+                synchro.cmd_uninstall()
+                self.assertEqual(json.loads(settings.read_text(encoding="utf-8")), original)
+            finally:
+                synchro.SETTINGS_PATH = old_settings
+                synchro.set_home(old_home)
+
+
+if __name__ == "__main__":
+    unittest.main()
