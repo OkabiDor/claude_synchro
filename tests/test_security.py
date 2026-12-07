@@ -654,6 +654,46 @@ class TestAwayOnly(HookHarness):
         self.assertEqual(len(texts), 1)
         self.assertIn("new summary", texts[0])
 
+    def _entry(self, folder, name, started, pid=None, session="s"):
+        d = self.home / folder
+        d.mkdir(exist_ok=True)
+        p = d / f"{name}.json"
+        p.write_text(json.dumps({"session_id": session, "pid": pid or os.getpid(),
+                                 "started": started, "message_id": 77, "sent_at": started}),
+                     encoding="utf-8")
+        return p
+
+    def test_out_of_date_summary_is_not_sent_and_never_replaces_newer(self):
+        # A hook that started later (same session) is already holding: this one,
+        # e.g. slowed down by summarizing, must drop out and leave the newer alone.
+        self.configure(notify_when="away", idle_minutes=5)
+        self.set_presence(idle=999, locked=False)
+        fake = self.start_fake([private_msg(OWNER, "go")])
+        newer = self._entry("holding", "newer", time.time() + 3600)
+        code, _, _ = self.run_away_hook(session="s")
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.sent, [])
+        self.assertTrue(newer.exists(), "older hook removed the newer summary's hold")
+
+    def test_newer_summary_replaces_older_one(self):
+        self.configure(notify_when="away", idle_minutes=5)
+        self.set_presence(idle=999, locked=False)
+        self.start_fake([private_msg(OWNER, "go")])
+        older = self._entry("pending", "older", time.time() - 60)
+        self.assertEqual(self.run_away_hook(session="s")[0], 2)
+        self.assertFalse(older.exists())
+
+    def test_entries_of_killed_hooks_are_cleaned_up(self):
+        self.configure(notify_when="away", idle_minutes=5)
+        self.set_presence(idle=999, locked=False)
+        self.start_fake([private_msg(OWNER, "go")])
+        p = subprocess.Popen([sys.executable, "-c", "pass"])
+        p.wait()
+        dead = self._entry("holding", "dead", time.time() + 3600, pid=p.pid,
+                           session="other-session")
+        self.assertEqual(self.run_away_hook(session="s")[0], 2)
+        self.assertFalse(dead.exists())
+
     def test_held_summary_times_out_quietly(self):
         self.configure(notify_when="away", idle_minutes=5, wait_seconds=3)
         fake = self.start_fake([])

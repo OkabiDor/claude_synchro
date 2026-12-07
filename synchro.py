@@ -363,14 +363,35 @@ def newest_pending_msg_id(thread: int | None = None) -> int | None:
     return best.get("message_id") if best else None
 
 
+# When this hook process started. Each Stop hook is its own process, so this orders
+# the summaries of one session: a newer one replaces older ones, never the reverse.
+STARTED = time.time()
+
+
+def _session_entries(session_id: str):
+    """(path, data) of the live hold and pending entries of a session. Entries left
+    by killed hooks are deleted on the way."""
+    for p in [*PENDING_DIR.glob("*.json"), *HOLD_DIR.glob("*.json")]:
+        d = load_json(p, {})
+        if "pid" in d and not pid_alive(d["pid"]):
+            p.unlink(missing_ok=True)
+            continue
+        if session_id and d.get("session_id") == session_id:
+            yield p, d
+
+
 def supersede_session(session_id: str) -> None:
     """End older waits from the same Claude session (e.g. you typed in the terminal
     meanwhile and Claude has finished again): only the newest summary takes replies."""
-    if not session_id:
-        return
-    for p in [*PENDING_DIR.glob("*.json"), *HOLD_DIR.glob("*.json")]:
-        if load_json(p, {}).get("session_id") == session_id:
+    for p, d in list(_session_entries(session_id)):
+        if d.get("started", 0) < STARTED:
             p.unlink(missing_ok=True)
+
+
+def newer_summary_exists(session_id: str) -> bool:
+    """True if a hook that started after this one, in the same session, is already
+    holding or waiting: then this summary is out of date and must not be sent."""
+    return any(d.get("started", 0) > STARTED for _, d in _session_entries(session_id))
 
 
 def wait_for_reply(tg: Telegram, cfg: dict, message_id: int, sent_at: float,
@@ -381,7 +402,8 @@ def wait_for_reply(tg: Telegram, cfg: dict, message_id: int, sent_at: float,
     supersede_session(session_id)
     pending_file = PENDING_DIR / f"{os.getpid()}-{message_id}.json"
     save_json(pending_file, {"message_id": message_id, "sent_at": sent_at, "pid": os.getpid(),
-                             "session_id": session_id, "thread": thread})
+                             "session_id": session_id, "thread": thread,
+                             "started": STARTED})
     try:
         while time.time() < deadline:
             if not pending_file.exists():
@@ -531,7 +553,7 @@ def hold_until_away(cfg: dict, session_id: str) -> bool:
     supersede_session(session_id)
     HOLD_DIR.mkdir(parents=True, exist_ok=True)
     hold = HOLD_DIR / f"{os.getpid()}.json"
-    save_json(hold, {"session_id": session_id, "pid": os.getpid()})
+    save_json(hold, {"session_id": session_id, "pid": os.getpid(), "started": STARTED})
     log("you're at the PC: holding the summary until you're away")
     deadline = time.time() + cfg["wait_seconds"]
     try:
@@ -649,7 +671,10 @@ def run_hook(rewake: bool = False) -> int:
         if rewake and not hold_until_away(cfg, hook.get("session_id") or ""):
             log("summary dropped: Claude finished again first, or the wait ran out")
             return 0
-        summary = build_summary(hook, cfg)
+        summary = build_summary(hook, cfg)  # may take a while (claude -p)
+        if newer_summary_exists(hook.get("session_id") or ""):
+            log("summary dropped: a newer one from the same session is on its way")
+            return 0
         header = f"🤖 Claude finished — {project}" + (f" [{session}]" if session else "")
         footer = "\n\n↩️ Reply to give the next instruction, or tap Done."
         sent_at = time.time()
