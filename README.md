@@ -3,7 +3,7 @@
 Control Claude Code from your phone. When Claude finishes a response:
 
 1. A **Stop hook** builds a short summary of what Claude just did.
-2. The summary goes to your **Telegram bot**, so you get a notification on every device signed in to Telegram: phone, desktop and web.
+2. The summary goes to your **Telegram bot**, so you get a notification on every device signed in to Telegram: phone, desktop and web. If you're working at the PC, it first waits a few minutes, and answering in the terminal cancels it (see `notify_when`).
 3. **Claude's turn ends right away.** Your terminal is free, and the hook keeps listening for your reply in the background.
 4. When you reply, **Claude wakes up** with your reply as its next instruction and keeps working. When it finishes, you get the next summary, and so on.
 
@@ -46,7 +46,7 @@ git clone https://github.com/OkabiDor/claude_synchro.git
 cd claude_synchro
 python synchro.py setup     # paste your token, then send your bot the one-time code it shows
 python synchro.py test      # optional: you get a test message; reply to it
-python synchro.py install   # adds the Stop hook to ~/.claude/settings.json
+python synchro.py install   # adds the hooks to ~/.claude/settings.json
 ```
 
 `setup` shows a random one-time code. Only the chat that sends that exact code is linked, so a stranger who finds your bot can't take it over during setup.
@@ -78,7 +78,7 @@ On macOS or Linux, use `python3` in place of `python` if needed.
 ```
 python synchro.py on | off     pause or resume without uninstalling
 python synchro.py status
-python synchro.py uninstall    remove the hook (a backup of settings.json is kept)
+python synchro.py uninstall    remove the hooks (a backup of settings.json is kept)
 ```
 
 ## Configuration: `~/.claude-synchro/config.json`
@@ -90,8 +90,8 @@ python synchro.py uninstall    remove the hook (a backup of settings.json is kep
 | `summary_mode` | `auto` | `raw` sends Claude's last message, trimmed. `claude` always summarizes it with `claude -p --model haiku`. `auto` summarizes only messages longer than 600 characters. |
 | `summary_max_chars` | 1200 | maximum length of a notification |
 | `stop_words` | stop, done, … | replies that end the loop |
-| `notify_when` | `away` | Background mode only (in blocking mode every summary is sent at once). `away`: while you're at the PC nothing is sent. The summary waits and goes out once the PC is locked or you've had no mouse/keyboard input for `idle_minutes`. If Claude finishes again first (you kept working in the terminal), the old summary is dropped. Windows only; elsewhere every summary is sent. `always`: send every summary right away. |
-| `idle_minutes` | 5 | how long without input counts as away |
+| `notify_when` | `smart` | Background mode only (in blocking mode every summary is sent at once). `smart`: if you last answered from the phone, the summary is sent at once. If you last answered in the terminal, it waits `delay_minutes`, and typing in that session meanwhile cancels it. After the wait it buzzes only if the PC had no mouse/keyboard input during the wait; otherwise it arrives silently. A locked PC sends at once. If you answer in the terminal after it was sent, the phone message is deleted. Input and lock checks are Windows only; elsewhere every summary buzzes. `always`: send every summary right away, with sound. |
+| `delay_minutes` | 3 | how long a summary waits for you to answer in the terminal |
 | `topics` | `true` | use one topic per project when the bot has Threaded Mode on. `false` keeps everything in one chat. |
 
 The log is in `~/.claude-synchro/synchro.log`.

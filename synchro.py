@@ -40,7 +40,7 @@ from pathlib import Path
 def set_home(path) -> None:
     """Point all local state at `path` (default ~/.claude-synchro)."""
     global HOME_DIR, CONFIG_PATH, STATE_PATH, INBOX_PATH, PENDING_DIR, CLAIMED_DIR, POLL_LOCK, \
-        TOPICS_PATH, HOLD_DIR
+        TOPICS_PATH, HOLD_DIR, CHANNEL_PATH
     HOME_DIR = Path(path)
     CONFIG_PATH = HOME_DIR / "config.json"   # bot token + your chat id (secret)
     STATE_PATH = HOME_DIR / "state.json"     # Telegram update offset
@@ -50,6 +50,7 @@ def set_home(path) -> None:
     POLL_LOCK = HOME_DIR / "poll.lock"
     TOPICS_PATH = HOME_DIR / "topics.json"   # project folder -> Telegram topic id
     HOLD_DIR = HOME_DIR / "holding"          # summaries held back while you're at the PC
+    CHANNEL_PATH = HOME_DIR / "channel.json"  # where you last answered: "pc" or "phone"
 
 
 set_home(os.environ.get("CLAUDE_SYNCHRO_HOME", Path.home() / ".claude-synchro"))
@@ -70,16 +71,19 @@ DEFAULT_CONFIG = {
     # One Telegram topic per project when the bot has topics turned on in BotFather;
     # otherwise everything goes to the one chat, each summary titled with its project.
     "topics": True,
-    # "away":   (background mode) hold the summary while you're at the PC; send it once
-    #           the PC is locked or you've been idle `idle_minutes`. If Claude finishes
-    #           again first (you kept working in the terminal), the old one is dropped.
-    # "always": send every summary right away.
-    "notify_when": "away",
-    "idle_minutes": 5,
+    # "smart" (background mode): if you last answered from the phone, send at once.
+    #     If you last answered in the terminal, wait `delay_minutes`; typing in that
+    #     session meanwhile cancels it. After the wait it buzzes only if the PC had no
+    #     input meanwhile, otherwise it arrives silently. Answering in the terminal
+    #     later deletes the phone message.
+    # "always": send every summary right away, with sound.
+    "notify_when": "smart",
+    "delay_minutes": 3,
     "stop_words": ["stop", "done", "/stop", "/done", "enough", "end", "ok stop"],
 }
 
 DONE_CB = "__synchro_done__"
+PHONE_MARK = "The user sent this instruction from their phone (via claude_synchro)"
 SUPERSEDED = object()  # a newer summary from the same session replaced this wait
 CONTINUE_CB = "__synchro_continue__"
 
@@ -168,7 +172,7 @@ class Telegram:
         return body["result"]
 
     def send(self, chat_id, text: str, buttons: bool = False, reply_to: int | None = None,
-             thread: int | None = None):
+             thread: int | None = None, silent: bool = False):
         markup = None
         if buttons:
             markup = {"inline_keyboard": [[
@@ -177,6 +181,7 @@ class Telegram:
             ]]}
         return self.call("sendMessage", chat_id=chat_id, text=text[:4000],
                          reply_markup=markup, message_thread_id=thread,
+                         disable_notification=True if silent else None,
                          reply_parameters={"message_id": reply_to} if reply_to else None)
 
 
@@ -480,22 +485,25 @@ def project_topic(tg: Telegram, cfg: dict, key: str, name: str, fresh: bool = Fa
         return None
 
 
-def send_summary(tg: Telegram, cfg: dict, text: str, key: str, name: str):
+def send_summary(tg: Telegram, cfg: dict, text: str, key: str, name: str,
+                 silent: bool = False):
     """Send to the project's topic; if that topic is gone, make a new one; if topics
     do not work at all, send to the plain chat. Returns (message, thread)."""
     thread = project_topic(tg, cfg, key, name)
     if thread:
         try:
-            return tg.send(cfg["chat_id"], text, buttons=True, thread=thread), thread
+            return tg.send(cfg["chat_id"], text, buttons=True, thread=thread,
+                               silent=silent), thread
         except Exception as e:
             log(f"topic send failed, recreating: {e}")
             thread = project_topic(tg, cfg, key, name, fresh=True)
             if thread:
                 try:
-                    return tg.send(cfg["chat_id"], text, buttons=True, thread=thread), thread
+                    return tg.send(cfg["chat_id"], text, buttons=True, thread=thread,
+                               silent=silent), thread
                 except Exception as e:
                     log(f"topic send failed again: {e}")
-    return tg.send(cfg["chat_id"], text, buttons=True), None
+    return tg.send(cfg["chat_id"], text, buttons=True, silent=silent), None
 
 
 # ------------------------------------------------------------------------ presence
@@ -526,44 +534,57 @@ def _windows_presence() -> tuple[float, bool]:
     return idle, locked
 
 
-def user_away(cfg: dict) -> bool:
-    """True if the PC is locked or has had no input for `idle_minutes`. Where this
-    can't be told (not Windows, or the check fails) you count as away, so nothing
-    is ever withheld by mistake."""
+def presence() -> tuple[float, bool]:
+    """(seconds since the last mouse/keyboard input, whether the PC is locked).
+    Where this can't be told (not Windows, or the check fails) the PC counts as
+    unused, so a summary is never kept quiet by mistake."""
     fake = os.environ.get("CLAUDE_SYNCHRO_PRESENCE_FILE")  # tests only
     try:
         if fake:
             d = load_json(Path(fake), {})
-            idle, locked = float(d.get("idle", 0)), bool(d.get("locked"))
-        elif os.name == "nt":
-            idle, locked = _windows_presence()
-        else:
-            return True
+            return float(d.get("idle", 0)), bool(d.get("locked"))
+        if os.name == "nt":
+            return _windows_presence()
     except Exception as e:
         log(f"presence check failed: {e}")
-        return True
-    return locked or idle >= float(cfg.get("idle_minutes", 5)) * 60
+    return float("inf"), False
 
 
-def hold_until_away(cfg: dict, session_id: str) -> bool:
-    """Wait while you're at the PC. False if this summary should not be sent: Claude
-    finished again in the same session meanwhile, or the wait ran out."""
-    if cfg.get("notify_when", "away") != "away" or user_away(cfg):
+def get_channel() -> str:
+    return load_json(CHANNEL_PATH, {}).get("channel", "pc")
+
+
+def set_channel(channel: str) -> None:
+    if get_channel() != channel:
+        save_json(CHANNEL_PATH, {"channel": channel, "at": time.time()})
+
+
+def hold_before_send(cfg: dict, session_id: str):
+    """Decide how this summary goes out. None: don't send it (you answered in the
+    terminal, or a newer summary replaced it). True: send with sound. False: send
+    silently (you're using the PC, just not answering Claude)."""
+    if cfg.get("notify_when", "smart") == "always" or get_channel() == "phone":
         return True
+    if presence()[1]:  # locked
+        return True
+    delay = float(cfg.get("delay_minutes", 3)) * 60
     supersede_session(session_id)
     HOLD_DIR.mkdir(parents=True, exist_ok=True)
     hold = HOLD_DIR / f"{os.getpid()}.json"
     save_json(hold, {"session_id": session_id, "pid": os.getpid(), "started": STARTED})
-    log("you're at the PC: holding the summary until you're away")
-    deadline = time.time() + cfg["wait_seconds"]
+    log(f"holding the summary {delay:.0f}s in case you answer in the terminal")
+    deadline = time.time() + delay
     try:
         while time.time() < deadline:
             if not hold.exists():
-                return False
-            if user_away(cfg):
+                return None
+            if get_channel() == "phone":  # you answered from the phone meanwhile
                 return True
-            time.sleep(2)
-        return False
+            time.sleep(1)
+        if not hold.exists():
+            return None
+        idle, locked = presence()
+        return locked or idle >= delay  # no input during the whole wait
     finally:
         hold.unlink(missing_ok=True)
 
@@ -668,8 +689,9 @@ def run_hook(rewake: bool = False) -> int:
 
     try:
         tg = Telegram(cfg["bot_token"])
-        if rewake and not hold_until_away(cfg, hook.get("session_id") or ""):
-            log("summary dropped: Claude finished again first, or the wait ran out")
+        loud = hold_before_send(cfg, hook.get("session_id") or "") if rewake else True
+        if loud is None:
+            log("summary dropped: answered in the terminal, or replaced by a newer one")
             return 0
         summary = build_summary(hook, cfg)  # may take a while (claude -p)
         if newer_summary_exists(hook.get("session_id") or ""):
@@ -679,7 +701,7 @@ def run_hook(rewake: bool = False) -> int:
         footer = "\n\n↩️ Reply to give the next instruction, or tap Done."
         sent_at = time.time()
         msg, thread = send_summary(tg, cfg, f"{header}\n\n{summary}{footer}",
-                                   project_dir, project)
+                                   project_dir, project, silent=not loud)
         message_id = msg["message_id"]
         log(f"sent summary for {project} (msg {message_id})")
 
@@ -689,6 +711,8 @@ def run_hook(rewake: bool = False) -> int:
         log(f"hook error: {e}")
         return 0  # never break Claude Code because of a notification problem
 
+    if reply is not SUPERSEDED and reply is not None:
+        set_channel("phone")
     if reply is SUPERSEDED:
         log("superseded by a newer summary from the same session")
         return 0
@@ -706,7 +730,7 @@ def run_hook(rewake: bool = False) -> int:
 
     _safe_send(tg, cfg, "👍 Got it, Claude is working on it…", message_id, thread)
     log(f"forwarding reply: {reply[:80]!r}")
-    reason = (f"The user sent this instruction from their phone (via claude_synchro):\n\n"
+    reason = (f"{PHONE_MARK}:\n\n"
               f"{reply}\n\nCarry it out. Your final message should briefly say what you did, "
               f"since it will be sent to the user's phone.")
     if rewake:
@@ -715,6 +739,42 @@ def run_hook(rewake: bool = False) -> int:
         return 2  # wakes Claude with the reply
     sys.stdout.write(json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False))
     sys.stdout.flush()
+    return 0
+
+
+def run_prompt_hook() -> int:
+    """UserPromptSubmit hook: you typed in the terminal, so you're at the PC. This
+    session's held summary is cancelled and its phone message deleted. Prints
+    nothing, since its output would be added to Claude's context."""
+    if os.environ.get("CLAUDE_SYNCHRO_CHILD"):
+        return 0
+    try:
+        hook = json.loads(sys.stdin.buffer.read().decode("utf-8", errors="replace") or "{}")
+    except json.JSONDecodeError:
+        return 0
+    cfg = load_config()
+    if not cfg["enabled"] or not cfg["bot_token"] or not cfg["chat_id"]:
+        return 0
+    if PHONE_MARK in str(hook.get("prompt", "")):
+        return 0  # Claude woken by a phone reply, not you typing
+    try:
+        ensure_private_dir()
+        set_channel("pc")
+        stale = []
+        for p, d in list(_session_entries(hook.get("session_id") or "")):
+            p.unlink(missing_ok=True)  # ends that hold or wait
+            if p.parent == PENDING_DIR and d.get("message_id"):
+                stale.append(d["message_id"])
+        if stale:
+            tg = Telegram(cfg["bot_token"])
+            for mid in stale:
+                try:
+                    tg.call("deleteMessage", timeout=5, chat_id=cfg["chat_id"], message_id=mid)
+                    log(f"answered in the terminal: deleted phone message {mid}")
+                except Exception as e:
+                    log(f"could not delete message {mid}: {e}")
+    except Exception as e:
+        log(f"prompt hook error: {e}")
     return 0
 
 
@@ -799,41 +859,48 @@ def hook_command(background: bool) -> str:
     return f'"{py}" "{SCRIPT_PATH.as_posix()}" hook' + (" --rewake" if background else "")
 
 
+def _remove_our_hooks(settings: dict) -> None:
+    hooks = settings.get("hooks", {})
+    for event in ("Stop", "UserPromptSubmit"):
+        groups = hooks.get(event, [])
+        for group in groups:
+            group["hooks"] = [h for h in group.get("hooks", [])
+                              if "synchro.py" not in h.get("command", "")]
+        groups[:] = [g for g in groups if g.get("hooks")]
+        if event in hooks and not groups:
+            hooks.pop(event)
+    if "hooks" in settings and not settings["hooks"]:
+        settings.pop("hooks")
+
+
 def cmd_install() -> int:
     settings = load_json(SETTINGS_PATH, {})
     if SETTINGS_PATH.exists():
         shutil.copy2(SETTINGS_PATH, SETTINGS_PATH.with_name("settings.json.synchro-backup"))
     cfg = load_config()
-    stop = settings.setdefault("hooks", {}).setdefault("Stop", [])
-    for group in stop:
-        group["hooks"] = [h for h in group.get("hooks", [])
-                          if "synchro.py" not in h.get("command", "")]
-    stop[:] = [g for g in stop if g.get("hooks")]
+    _remove_our_hooks(settings)
+    hooks = settings.setdefault("hooks", {})
     background = cfg.get("mode", "background") != "blocking"
     entry = {"type": "command", "command": hook_command(background),
              "timeout": int(cfg["wait_seconds"]) + 120}
     if background:
         entry["asyncRewake"] = True
-    stop.append({"hooks": [entry]})
+    hooks.setdefault("Stop", []).append({"hooks": [entry]})
+    # Tells the Stop hook you're at the PC; cancels the phone message you no longer need.
+    prompt = f'"{Path(sys.executable).as_posix()}" "{SCRIPT_PATH.as_posix()}" prompt'
+    hooks.setdefault("UserPromptSubmit", []).append(
+        {"hooks": [{"type": "command", "command": prompt, "timeout": 15}]})
     save_json(SETTINGS_PATH, settings)
-    print(f"Stop hook installed in {SETTINGS_PATH} ({'background' if background else 'blocking'} mode)")
-    print("It applies to Claude Code sessions started from now on.")
+    print(f"Hooks installed in {SETTINGS_PATH} ({'background' if background else 'blocking'} mode)")
+    print("They apply to Claude Code sessions started from now on.")
     return 0
 
 
 def cmd_uninstall() -> int:
     settings = load_json(SETTINGS_PATH, {})
-    stop = settings.get("hooks", {}).get("Stop", [])
-    for group in stop:
-        group["hooks"] = [h for h in group.get("hooks", [])
-                          if "synchro.py" not in h.get("command", "")]
-    stop[:] = [g for g in stop if g.get("hooks")]
-    if not stop:
-        settings.get("hooks", {}).pop("Stop", None)
-    if "hooks" in settings and not settings["hooks"]:
-        settings.pop("hooks")
+    _remove_our_hooks(settings)
     save_json(SETTINGS_PATH, settings)
-    print("Stop hook removed.")
+    print("Hooks removed.")
     return 0
 
 
@@ -895,6 +962,8 @@ def main() -> int:
     cmd = sys.argv[1] if len(sys.argv) > 1 else "help"
     if cmd == "hook":
         return run_hook(rewake="--rewake" in sys.argv[2:])
+    if cmd == "prompt":
+        return run_prompt_hook()
     if cmd == "setup":
         return cmd_setup()
     if cmd == "install":

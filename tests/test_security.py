@@ -586,8 +586,8 @@ class TestProjectTopics(HookHarness):
         self.assert_only_owner_contacted()
 
 
-class TestAwayOnly(HookHarness):
-    """notify_when=away: nothing reaches the phone while you're at the PC."""
+class TestSmartDelivery(HookHarness):
+    """notify_when=smart: the phone only gets what you didn't answer at the PC."""
 
     def setUp(self):
         super().setUp()
@@ -597,62 +597,124 @@ class TestAwayOnly(HookHarness):
     def set_presence(self, idle, locked):
         self.presence.write_text(json.dumps({"idle": idle, "locked": locked}), encoding="utf-8")
 
-    def run_away_hook(self, **kw):
-        return self.run_hook(rewake=True,
-                             extra_env={"CLAUDE_SYNCHRO_PRESENCE_FILE": str(self.presence)}, **kw)
+    def set_channel(self, ch):
+        (self.home / "channel.json").write_text(json.dumps({"channel": ch}), encoding="utf-8")
+
+    def channel(self):
+        return json.loads((self.home / "channel.json").read_text(encoding="utf-8"))["channel"]
+
+    def env(self):
+        return {"CLAUDE_SYNCHRO_PRESENCE_FILE": str(self.presence)}
+
+    def run_smart_hook(self, **kw):
+        return self.run_hook(rewake=True, extra_env=self.env(), **kw)
+
+    def run_prompt(self, prompt="next thing", session="s"):
+        env = dict(os.environ, CLAUDE_SYNCHRO_HOME=str(self.home), PYTHONIOENCODING="utf-8",
+                   CLAUDE_SYNCHRO_API=self.fake.url)
+        env.pop("CLAUDE_SYNCHRO_CHILD", None)
+        r = subprocess.run([sys.executable, str(ROOT / "synchro.py"), "prompt"],
+                           input=json.dumps({"session_id": session, "prompt": prompt,
+                                             "hook_event_name": "UserPromptSubmit"}).encode(),
+                           capture_output=True, env=env, timeout=30)
+        return r.returncode, r.stdout.decode()
 
     def _start(self, results, name, session="s"):
         import threading
         t = threading.Thread(target=lambda: results.__setitem__(
-            name, self.run_away_hook(message=name, session=session)))
+            name, self.run_smart_hook(message=name, session=session)))
         t.start()
         return t
 
-    def test_sent_at_once_when_already_idle(self):
-        self.configure(notify_when="away", idle_minutes=5)
-        self.set_presence(idle=301, locked=False)
+    def summaries(self):
+        return [m for m in self.fake.sent if m.get("reply_markup")]
+
+    def test_after_phone_reply_next_summary_is_sent_at_once_and_loud(self):
+        self.configure(notify_when="smart", delay_minutes=10)
+        self.start_fake([private_msg(OWNER, "go")], [private_msg(OWNER, "again")])
+        self.set_channel("phone")
+        start = time.time()
+        self.assertEqual(self.run_smart_hook()[0], 2)
+        self.assertLess(time.time() - start, 10)
+        self.assertNotIn("disable_notification", self.summaries()[0])
+        self.assertEqual(self.channel(), "phone")
+
+    def test_phone_reply_switches_channel_to_phone(self):
+        self.configure(notify_when="smart", delay_minutes=0.02)
         self.start_fake([private_msg(OWNER, "go")])
-        self.assertEqual(self.run_away_hook()[0], 2)
+        self.set_presence(idle=999, locked=False)
+        self.set_channel("pc")
+        self.assertEqual(self.run_smart_hook()[0], 2)
+        self.assertEqual(self.channel(), "phone")
 
-    def test_held_while_active_then_sent_when_locked(self):
-        self.configure(notify_when="away", idle_minutes=5, wait_seconds=30)
+    def test_answering_in_terminal_during_delay_cancels_summary(self):
+        self.configure(notify_when="smart", delay_minutes=0.5)
         fake = self.start_fake([private_msg(OWNER, "go")])
         res = {}
         t = self._start(res, "first")
-        time.sleep(3)
-        self.assertEqual(fake.sent, [], "sent while the user was at the PC")
-        self.set_presence(idle=0, locked=True)
-        t.join(30)
-        self.assertEqual(res["first"][0], 2)
-        self.assertEqual(len([s for s in fake.sent if s.get("reply_markup")]), 1)
-
-    def test_held_until_idle_long_enough(self):
-        self.configure(notify_when="away", idle_minutes=5, wait_seconds=30)
-        fake = self.start_fake([private_msg(OWNER, "go")])
-        res = {}
-        t = self._start(res, "first")
-        self.set_presence(idle=200, locked=False)
-        time.sleep(3)
-        self.assertEqual(fake.sent, [])
-        self.set_presence(idle=300, locked=False)
-        t.join(30)
-        self.assertEqual(res["first"][0], 2)
-
-    def test_held_summary_dropped_when_claude_finishes_again(self):
-        # You kept working in the terminal: the old summary must never be sent.
-        self.configure(notify_when="away", idle_minutes=5, wait_seconds=30)
-        fake = self.start_fake([private_msg(OWNER, "go")])
-        res = {}
-        old = self._start(res, "old summary")
         time.sleep(2)
-        new = self._start(res, "new summary")
-        old.join(30)
-        self.assertEqual(res["old summary"][0], 0)
+        self.assertEqual(self.run_prompt(), (0, ""))
+        t.join(30)
+        self.assertEqual(res["first"][0], 0)
+        self.assertEqual(fake.sent, [])
+
+    def test_after_delay_sent_loud_if_pc_unused(self):
+        self.configure(notify_when="smart", delay_minutes=0.05)
+        fake = self.start_fake([private_msg(OWNER, "go")])
+        self.set_presence(idle=999, locked=False)
+        self.assertEqual(self.run_smart_hook()[0], 2)
+        self.assertNotIn("disable_notification", self.summaries()[0])
+
+    def test_after_delay_sent_silently_if_pc_in_use(self):
+        self.configure(notify_when="smart", delay_minutes=0.05)
+        self.start_fake([private_msg(OWNER, "go")])
+        self.set_presence(idle=1, locked=False)
+        self.assertEqual(self.run_smart_hook()[0], 2)
+        self.assertTrue(self.summaries()[0]["disable_notification"])
+
+    def test_locked_pc_sends_at_once(self):
+        self.configure(notify_when="smart", delay_minutes=10)
+        self.start_fake([private_msg(OWNER, "go")])
         self.set_presence(idle=0, locked=True)
-        new.join(30)
-        texts = [s["text"] for s in fake.sent if s.get("reply_markup")]
-        self.assertEqual(len(texts), 1)
-        self.assertIn("new summary", texts[0])
+        start = time.time()
+        self.assertEqual(self.run_smart_hook()[0], 2)
+        self.assertLess(time.time() - start, 10)
+
+    def test_answering_in_terminal_deletes_sent_phone_message(self):
+        self.configure(notify_when="smart", wait_seconds=30)
+        fake = self.start_fake([])
+        self.set_channel("phone")
+        res = {}
+        t = self._start(res, "first")
+        while not fake.sent:
+            time.sleep(0.05)
+        time.sleep(0.5)
+        self.assertEqual(self.run_prompt(), (0, ""))
+        t.join(30)
+        self.assertEqual(res["first"][0], 0, "the wait must end, not wake Claude")
+        self.assertEqual(fake.deleted, [fake.sent[0]["message_id"]])
+        self.assertEqual(self.channel(), "pc")
+
+    def test_terminal_answer_leaves_other_sessions_alone(self):
+        self.configure(notify_when="smart", wait_seconds=6)
+        fake = self.start_fake([])
+        self.set_channel("phone")
+        res = {}
+        t = self._start(res, "other", session="other")
+        while not fake.sent:
+            time.sleep(0.05)
+        time.sleep(0.5)
+        self.run_prompt(session="s")
+        self.assertEqual(fake.deleted, [])
+        self.assertTrue(t.is_alive())
+        t.join(30)
+
+    def test_phone_wakeup_prompt_does_not_count_as_typing(self):
+        self.configure(notify_when="smart")
+        self.start_fake([])
+        self.set_channel("phone")
+        self.run_prompt(prompt=synchro.PHONE_MARK + ":\n\ndo it")
+        self.assertEqual(self.channel(), "phone")
 
     def _entry(self, folder, name, started, pid=None, session="s"):
         d = self.home / folder
@@ -664,41 +726,47 @@ class TestAwayOnly(HookHarness):
         return p
 
     def test_out_of_date_summary_is_not_sent_and_never_replaces_newer(self):
-        # A hook that started later (same session) is already holding: this one,
-        # e.g. slowed down by summarizing, must drop out and leave the newer alone.
-        self.configure(notify_when="away", idle_minutes=5)
-        self.set_presence(idle=999, locked=False)
+        self.configure(notify_when="smart")
+        self.set_channel("phone")
         fake = self.start_fake([private_msg(OWNER, "go")])
         newer = self._entry("holding", "newer", time.time() + 3600)
-        code, _, _ = self.run_away_hook(session="s")
-        self.assertEqual(code, 0)
+        self.assertEqual(self.run_smart_hook(session="s")[0], 0)
         self.assertEqual(fake.sent, [])
         self.assertTrue(newer.exists(), "older hook removed the newer summary's hold")
 
     def test_newer_summary_replaces_older_one(self):
-        self.configure(notify_when="away", idle_minutes=5)
-        self.set_presence(idle=999, locked=False)
+        self.configure(notify_when="smart")
+        self.set_channel("phone")
         self.start_fake([private_msg(OWNER, "go")])
         older = self._entry("pending", "older", time.time() - 60)
-        self.assertEqual(self.run_away_hook(session="s")[0], 2)
+        self.assertEqual(self.run_smart_hook(session="s")[0], 2)
         self.assertFalse(older.exists())
 
     def test_entries_of_killed_hooks_are_cleaned_up(self):
-        self.configure(notify_when="away", idle_minutes=5)
-        self.set_presence(idle=999, locked=False)
+        self.configure(notify_when="smart")
+        self.set_channel("phone")
         self.start_fake([private_msg(OWNER, "go")])
         p = subprocess.Popen([sys.executable, "-c", "pass"])
         p.wait()
         dead = self._entry("holding", "dead", time.time() + 3600, pid=p.pid,
                            session="other-session")
-        self.assertEqual(self.run_away_hook(session="s")[0], 2)
+        self.assertEqual(self.run_smart_hook(session="s")[0], 2)
         self.assertFalse(dead.exists())
 
-    def test_held_summary_times_out_quietly(self):
-        self.configure(notify_when="away", idle_minutes=5, wait_seconds=3)
-        fake = self.start_fake([])
-        self.assertEqual(self.run_away_hook()[0], 0)
-        self.assertEqual(fake.sent, [])
+    def test_held_summary_replaced_when_claude_finishes_again(self):
+        self.configure(notify_when="smart", delay_minutes=0.1)
+        fake = self.start_fake([private_msg(OWNER, "go")])
+        self.set_presence(idle=999, locked=False)
+        res = {}
+        old = self._start(res, "old summary")
+        time.sleep(2)
+        new = self._start(res, "new summary")
+        old.join(30)
+        new.join(30)
+        self.assertEqual(res["old summary"][0], 0)
+        texts = [m["text"] for m in self.summaries()]
+        self.assertEqual(len(texts), 1)
+        self.assertIn("new summary", texts[0])
 
 
 class TestInstall(unittest.TestCase):
@@ -722,6 +790,10 @@ class TestInstall(unittest.TestCase):
                 self.assertTrue(ours["asyncRewake"])  # background mode is the default
                 self.assertTrue(ours["command"].endswith("hook --rewake"))
                 self.assertIn("echo other", cmds)
+                prompt = [h["command"] for g in data["hooks"]["UserPromptSubmit"]
+                          for h in g["hooks"]]
+                self.assertEqual(len(prompt), 1)
+                self.assertTrue(prompt[0].endswith("synchro.py\" prompt"))
                 self.assertEqual(data["theme"], "dark")
                 self.assertNotIn(TOKEN, settings.read_text(encoding="utf-8"))
                 synchro.cmd_uninstall()

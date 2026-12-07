@@ -24,6 +24,7 @@ class FakeTelegram:
         self._uid = 1000
         self._mid = 1
         self.fail_with: dict | None = None  # e.g. {"ok": False, "description": "..."}
+        self.deleted: list[int] = []
         self.topics_enabled = False  # BotFather "Threaded Mode"
         self.topics: dict[int, str] = {}  # live topic id -> name
         fake = self
@@ -112,6 +113,10 @@ class FakeTelegram:
                 if res or time.time() >= deadline:
                     return {"ok": True, "result": res}
                 time.sleep(0.05)
+        if method == "deleteMessage":
+            with self.lock:
+                self.deleted.append(body["message_id"])
+            return {"ok": True, "result": True}
         if method == "answerCallbackQuery":
             return {"ok": True, "result": True}
         return {"ok": False, "description": f"unknown method {method}"}
