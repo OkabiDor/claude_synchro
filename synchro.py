@@ -39,7 +39,8 @@ from pathlib import Path
 
 def set_home(path) -> None:
     """Point all local state at `path` (default ~/.claude-synchro)."""
-    global HOME_DIR, CONFIG_PATH, STATE_PATH, INBOX_PATH, PENDING_DIR, CLAIMED_DIR, POLL_LOCK
+    global HOME_DIR, CONFIG_PATH, STATE_PATH, INBOX_PATH, PENDING_DIR, CLAIMED_DIR, POLL_LOCK, \
+        TOPICS_PATH
     HOME_DIR = Path(path)
     CONFIG_PATH = HOME_DIR / "config.json"   # bot token + your chat id (secret)
     STATE_PATH = HOME_DIR / "state.json"     # Telegram update offset
@@ -47,6 +48,7 @@ def set_home(path) -> None:
     PENDING_DIR = HOME_DIR / "pending"       # one file per session currently waiting
     CLAIMED_DIR = HOME_DIR / "claimed"       # one file per update already taken
     POLL_LOCK = HOME_DIR / "poll.lock"
+    TOPICS_PATH = HOME_DIR / "topics.json"   # project folder -> Telegram topic id
 
 
 set_home(os.environ.get("CLAUDE_SYNCHRO_HOME", Path.home() / ".claude-synchro"))
@@ -64,6 +66,9 @@ DEFAULT_CONFIG = {
     "wait_seconds": 28800,         # how long a reply is accepted (8 hours)
     "summary_mode": "auto",       # "auto" | "claude" | "raw"
     "summary_max_chars": 1200,
+    # One Telegram topic per project when the bot has topics turned on in BotFather;
+    # otherwise everything goes to the one chat, each summary titled with its project.
+    "topics": True,
     "stop_words": ["stop", "done", "/stop", "/done", "enough", "end", "ok stop"],
 }
 
@@ -155,7 +160,8 @@ class Telegram:
                                       f"{body.get('description', 'error')}"))
         return body["result"]
 
-    def send(self, chat_id, text: str, buttons: bool = False, reply_to: int | None = None):
+    def send(self, chat_id, text: str, buttons: bool = False, reply_to: int | None = None,
+             thread: int | None = None):
         markup = None
         if buttons:
             markup = {"inline_keyboard": [[
@@ -163,7 +169,7 @@ class Telegram:
                 {"text": "✅ Done", "callback_data": DONE_CB},
             ]]}
         return self.call("sendMessage", chat_id=chat_id, text=text[:4000],
-                         reply_markup=markup,
+                         reply_markup=markup, message_thread_id=thread,
                          reply_parameters={"message_id": reply_to} if reply_to else None)
 
 
@@ -335,12 +341,15 @@ def claim(update_id: int) -> bool:
         return False
 
 
-def newest_pending_msg_id() -> int | None:
+def newest_pending_msg_id(thread: int | None = None) -> int | None:
+    """The newest waiting summary, or the newest one in topic `thread` if given."""
     best = None
     for p in PENDING_DIR.glob("*.json"):
         d = load_json(p, {})
         if d and "pid" in d and not pid_alive(d["pid"]):
             p.unlink(missing_ok=True)  # left behind by a killed hook
+            continue
+        if thread is not None and d.get("thread") != thread:
             continue
         if d and (best is None or d.get("sent_at", 0) > best.get("sent_at", 0)):
             best = d
@@ -358,14 +367,14 @@ def supersede_session(session_id: str) -> None:
 
 
 def wait_for_reply(tg: Telegram, cfg: dict, message_id: int, sent_at: float,
-                   session_id: str = ""):
+                   session_id: str = "", thread: int | None = None):
     """Return the reply text, DONE_CB, SUPERSEDED, or None on timeout."""
     chat_id = cfg["chat_id"]
     deadline = time.time() + cfg["wait_seconds"]
     supersede_session(session_id)
     pending_file = PENDING_DIR / f"{os.getpid()}-{message_id}.json"
     save_json(pending_file, {"message_id": message_id, "sent_at": sent_at, "pid": os.getpid(),
-                             "session_id": session_id})
+                             "session_id": session_id, "thread": thread})
     try:
         while time.time() < deadline:
             if not pending_file.exists():
@@ -394,10 +403,7 @@ def wait_for_reply(tg: Telegram, cfg: dict, message_id: int, sent_at: float,
                 text = (msg.get("text") or msg.get("caption") or "").strip()
                 if not text:
                     continue
-                reply_to = (msg.get("reply_to_message") or {}).get("message_id")
-                # A Telegram "reply" goes to the session it replies to; a plain
-                # message goes to the most recently notified waiting session.
-                target = reply_to if reply_to else newest_pending_msg_id()
+                target = reply_target(msg)
                 if target != message_id or not claim(uid):
                     continue
                 return text
@@ -405,6 +411,62 @@ def wait_for_reply(tg: Telegram, cfg: dict, message_id: int, sent_at: float,
         return None
     finally:
         pending_file.unlink(missing_ok=True)
+
+
+def reply_target(msg: dict) -> int | None:
+    """Which summary a message answers: the one it replies to; else the newest
+    waiting summary in the topic it was written in; else the newest overall."""
+    replied = msg.get("reply_to_message") or {}
+    reply_to = replied.get("message_id")
+    thread = msg.get("message_thread_id")
+    # Inside a topic, Telegram marks plain messages as replies to the topic's start.
+    if reply_to and (reply_to == thread or "forum_topic_created" in replied):
+        reply_to = None
+    if reply_to:
+        return reply_to
+    if thread:
+        return newest_pending_msg_id(thread)
+    return newest_pending_msg_id()
+
+
+# -------------------------------------------------------------------------- topics
+
+def project_topic(tg: Telegram, cfg: dict, key: str, name: str, fresh: bool = False):
+    """The Telegram topic for this project, created on first use. None when the bot
+    has no topics (turn on Threaded Mode in BotFather) or anything goes wrong."""
+    if not cfg.get("topics", True):
+        return None
+    try:
+        topics = load_json(TOPICS_PATH, {})
+        if not fresh and key in topics:
+            return topics[key]
+        if not tg.call("getMe").get("has_topics_enabled"):
+            return None
+        t = tg.call("createForumTopic", chat_id=cfg["chat_id"], name=name[:128] or "Claude")
+        topics[key] = t["message_thread_id"]
+        save_json(TOPICS_PATH, topics)
+        return topics[key]
+    except Exception as e:
+        log(f"topics unavailable: {e}")
+        return None
+
+
+def send_summary(tg: Telegram, cfg: dict, text: str, key: str, name: str):
+    """Send to the project's topic; if that topic is gone, make a new one; if topics
+    do not work at all, send to the plain chat. Returns (message, thread)."""
+    thread = project_topic(tg, cfg, key, name)
+    if thread:
+        try:
+            return tg.send(cfg["chat_id"], text, buttons=True, thread=thread), thread
+        except Exception as e:
+            log(f"topic send failed, recreating: {e}")
+            thread = project_topic(tg, cfg, key, name, fresh=True)
+            if thread:
+                try:
+                    return tg.send(cfg["chat_id"], text, buttons=True, thread=thread), thread
+                except Exception as e:
+                    log(f"topic send failed again: {e}")
+    return tg.send(cfg["chat_id"], text, buttons=True), None
 
 
 # ------------------------------------------------------------------------- summary
@@ -501,7 +563,8 @@ def run_hook(rewake: bool = False) -> int:
 
     ensure_private_dir()
     PENDING_DIR.mkdir(parents=True, exist_ok=True)
-    project = Path(hook.get("cwd") or os.getcwd()).name
+    project_dir = str(Path(hook.get("cwd") or os.getcwd()))
+    project = Path(project_dir).name
     session = (hook.get("session_id") or "")[:6]
 
     try:
@@ -510,11 +573,13 @@ def run_hook(rewake: bool = False) -> int:
         header = f"🤖 Claude finished — {project}" + (f" [{session}]" if session else "")
         footer = "\n\n↩️ Reply to give the next instruction, or tap Done."
         sent_at = time.time()
-        msg = tg.send(cfg["chat_id"], f"{header}\n\n{summary}{footer}", buttons=True)
+        msg, thread = send_summary(tg, cfg, f"{header}\n\n{summary}{footer}",
+                                   project_dir, project)
         message_id = msg["message_id"]
         log(f"sent summary for {project} (msg {message_id})")
 
-        reply = wait_for_reply(tg, cfg, message_id, sent_at, hook.get("session_id") or "")
+        reply = wait_for_reply(tg, cfg, message_id, sent_at, hook.get("session_id") or "",
+                               thread)
     except Exception as e:
         log(f"hook error: {e}")
         return 0  # never break Claude Code because of a notification problem
@@ -524,17 +589,17 @@ def run_hook(rewake: bool = False) -> int:
         return 0
     if reply is None:
         _safe_send(tg, cfg, "⏱ No reply in time — replies to this message are no longer "
-                            "picked up. Continue at the computer.", message_id)
+                            "picked up. Continue at the computer.", message_id, thread)
         log("timeout")
         return 0
     if reply == DONE_CB or reply.lower().strip() in cfg["stop_words"]:
-        _safe_send(tg, cfg, "✅ OK, Claude is done.", message_id)
+        _safe_send(tg, cfg, "✅ OK, Claude is done.", message_id, thread)
         log("user ended the loop")
         return 0
     if reply == CONTINUE_CB:
         reply = "Continue with the next step."
 
-    _safe_send(tg, cfg, "👍 Got it, Claude is working on it…", message_id)
+    _safe_send(tg, cfg, "👍 Got it, Claude is working on it…", message_id, thread)
     log(f"forwarding reply: {reply[:80]!r}")
     reason = (f"The user sent this instruction from their phone (via claude_synchro):\n\n"
               f"{reply}\n\nCarry it out. Your final message should briefly say what you did, "
@@ -548,9 +613,10 @@ def run_hook(rewake: bool = False) -> int:
     return 0
 
 
-def _safe_send(tg: Telegram, cfg: dict, text: str, reply_to: int | None = None) -> None:
+def _safe_send(tg: Telegram, cfg: dict, text: str, reply_to: int | None = None,
+               thread: int | None = None) -> None:
     try:
-        tg.send(cfg["chat_id"], text, reply_to=reply_to)
+        tg.send(cfg["chat_id"], text, reply_to=reply_to, thread=thread)
     except Exception as e:
         log(f"send failed: {e}")
 

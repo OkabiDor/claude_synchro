@@ -24,6 +24,8 @@ class FakeTelegram:
         self._uid = 1000
         self._mid = 1
         self.fail_with: dict | None = None  # e.g. {"ok": False, "description": "..."}
+        self.topics_enabled = False  # BotFather "Threaded Mode"
+        self.topics: dict[int, str] = {}  # live topic id -> name
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -75,8 +77,20 @@ class FakeTelegram:
         if self.fail_with:
             return self.fail_with
         if method == "getMe":
-            return {"ok": True, "result": {"id": 1, "is_bot": True, "username": "test_bot"}}
+            return {"ok": True, "result": {"id": 1, "is_bot": True, "username": "test_bot",
+                                           "has_topics_enabled": self.topics_enabled}}
+        if method == "createForumTopic":
+            if not self.topics_enabled:
+                return {"ok": False, "description": "Bad Request: the chat is not a forum"}
+            with self.lock:
+                self._mid += 1
+                self.topics[self._mid] = body["name"]
+                return {"ok": True, "result": {"message_thread_id": self._mid,
+                                               "name": body["name"]}}
         if method == "sendMessage":
+            thread = body.get("message_thread_id")
+            if thread is not None and thread not in self.topics:
+                return {"ok": False, "description": "Bad Request: message thread not found"}
             with self.lock:
                 self._mid += 1
                 mid = self._mid
@@ -105,12 +119,16 @@ class FakeTelegram:
 
 # -- update factories -------------------------------------------------------
 
-def private_msg(user_id: int, text: str, date="$NOW", reply_to=None) -> dict:
+def private_msg(user_id: int, text: str, date="$NOW", reply_to=None, thread=None) -> dict:
     m = {"message_id": 5000, "date": date, "text": text,
          "chat": {"id": user_id, "type": "private"},
          "from": {"id": user_id, "is_bot": False, "first_name": "x"}}
     if reply_to is not None:
         m["reply_to_message"] = {"message_id": reply_to}
+    if thread is not None:  # a plain message written inside a topic
+        m["message_thread_id"] = thread
+        m["is_topic_message"] = True
+        m.setdefault("reply_to_message", {"message_id": thread, "forum_topic_created": {}})
     return {"message": m}
 
 

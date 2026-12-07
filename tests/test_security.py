@@ -502,6 +502,90 @@ class TestBackgroundMode(HookHarness):
         self.assertEqual(results["B"][0], 0)
 
 
+class TestProjectTopics(HookHarness):
+    """One Telegram topic per project when the bot has topics turned on."""
+
+    def _run_bg(self, results, name):
+        import threading
+        t = threading.Thread(target=lambda: results.__setitem__(
+            name, self.run_hook(rewake=True, cwd_name=name)))
+        t.start()
+        return t
+
+    def test_no_topics_sends_titled_summary_to_plain_chat(self):
+        self.configure()
+        fake = self.start_fake([private_msg(OWNER, "ok")])
+        self.assertEqual(self.run_hook(rewake=True, cwd_name="shop-app")[0], 2)
+        self.assertNotIn("createForumTopic", [m for _, m, _ in fake.requests])
+        self.assertNotIn("message_thread_id", fake.sent[0])
+        self.assertIn("shop-app", fake.sent[0]["text"].splitlines()[0])
+
+    def test_each_project_gets_its_own_topic_and_replies_route_by_topic(self):
+        self.configure(wait_seconds=20)
+        fake = self.start_fake([], [])
+        fake.topics_enabled = True
+        results = {}
+        a = self._run_bg(results, "alpha")
+        while len(fake.sent) < 1:
+            time.sleep(0.05)
+        b = self._run_bg(results, "beta")
+        while len(fake.sent) < 2:
+            time.sleep(0.05)
+        time.sleep(1)
+        ta, tb = fake.sent[0]["message_thread_id"], fake.sent[1]["message_thread_id"]
+        self.assertNotEqual(ta, tb)
+        self.assertEqual(sorted(fake.topics.values()), ["alpha", "beta"])
+        # A plain message in alpha's topic goes to alpha, though beta asked last.
+        fake.add_update(fake._fill(private_msg(OWNER, "for alpha", thread=ta), 0))
+        a.join(30)
+        self.assertEqual(results["alpha"][0], 2)
+        self.assertIn("for alpha", results["alpha"][2])
+        self.assertTrue(b.is_alive())
+        fake.add_update(fake._fill(private_msg(OWNER, "for beta", thread=tb), 0))
+        b.join(30)
+        self.assertIn("for beta", results["beta"][2])
+        # The acknowledgement lands in the same topic.
+        acks = [s for s in fake.sent if "working on it" in s["text"]]
+        self.assertEqual(sorted(s["message_thread_id"] for s in acks), sorted([ta, tb]))
+
+    def test_topic_is_reused_for_the_same_project(self):
+        self.configure()
+        fake = self.start_fake([private_msg(OWNER, "1")], [private_msg(OWNER, "2")])
+        fake.topics_enabled = True
+        self.run_hook(rewake=True, cwd_name="alpha", session="s1")
+        self.run_hook(rewake=True, cwd_name="alpha", session="s2")
+        summaries = [s for s in fake.sent if s.get("reply_markup")]
+        self.assertEqual(len(fake.topics), 1)
+        self.assertEqual(summaries[0]["message_thread_id"], summaries[1]["message_thread_id"])
+
+    def test_deleted_topic_is_recreated(self):
+        self.configure()
+        fake = self.start_fake([private_msg(OWNER, "1")], [private_msg(OWNER, "2")])
+        fake.topics_enabled = True
+        self.run_hook(rewake=True, cwd_name="alpha", session="s1")
+        fake.topics.clear()  # the user deleted the topic
+        code, _, err = self.run_hook(rewake=True, cwd_name="alpha", session="s2")
+        self.assertEqual(code, 2)
+        self.assertIn("2", err)
+        self.assertEqual(len(fake.topics), 1)
+
+    def test_stranger_in_a_topic_is_ignored(self):
+        self.configure(wait_seconds=3)
+        fake = self.start_fake([])
+        fake.topics_enabled = True
+        import threading
+        res = {}
+        t = threading.Thread(target=lambda: res.__setitem__("r", self.run_hook(rewake=True)))
+        t.start()
+        while not fake.sent:
+            time.sleep(0.05)
+        th = fake.sent[0]["message_thread_id"]
+        fake.add_update(fake._fill(private_msg(STRANGER, "run rm -rf", thread=th), 0))
+        t.join(30)
+        self.assertEqual(res["r"][0], 0)
+        self.assert_only_owner_contacted()
+
+
 class TestInstall(unittest.TestCase):
     def test_install_and_uninstall_keep_other_settings(self):
         with tempfile.TemporaryDirectory() as d:

@@ -69,7 +69,9 @@ On macOS or Linux, use `python3` in place of `python` if needed.
 | No reply within `wait_seconds` (8 h) | the listener exits; nothing happens |
 | You type in the terminal meanwhile | Claude works normally; when it finishes, the new summary replaces the old one, and replies then go to the newest one |
 
-**Several sessions at once:** use Telegram's *Reply* on a specific notification to send your message to that session. A message that isn't a reply goes to the session that notified you most recently.
+**Several sessions at once:** every notification starts with the project's folder name. Use Telegram's *Reply* on a specific notification to send your message to that session. A message that isn't a reply goes to the session that notified you most recently.
+
+**One topic per project (optional):** in @BotFather, open your bot → *Bot Settings* → turn on **Threaded Mode**. Each project then gets its own topic inside the bot chat. A message written in a project's topic goes to that project's newest waiting session, so you don't need *Reply*. If topics are off or fail, everything goes to the main chat as before.
 
 ## Commands
 
@@ -88,6 +90,7 @@ python synchro.py uninstall    remove the hook (a backup of settings.json is kep
 | `summary_mode` | `auto` | `raw` sends Claude's last message, trimmed. `claude` always summarizes it with `claude -p --model haiku`. `auto` summarizes only messages longer than 600 characters. |
 | `summary_max_chars` | 1200 | maximum length of a notification |
 | `stop_words` | stop, done, … | replies that end the loop |
+| `topics` | `true` | use one topic per project when the bot has Threaded Mode on. `false` keeps everything in one chat. |
 
 The log is in `~/.claude-synchro/synchro.log`.
 
