@@ -172,18 +172,68 @@ class Telegram:
 # Telegram's getUpdates at a time (poll.lock); every update it receives is appended
 # to inbox.jsonl, and each waiting session picks the ones addressed to it.
 
+def pid_alive(pid) -> bool:
+    """True if a process with this id is running. Unknown ids count as alive, so a
+    lock is never broken on a guess. (On Windows os.kill would terminate it, so the
+    check goes through OpenProcess instead.)"""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return True
+    if pid <= 0:
+        return True
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        k32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() == 5  # access denied: it exists
+        try:
+            code = wintypes.DWORD()
+            if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return True
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def try_lock() -> bool:
+    if try_lock_once():
+        return True
+    try:
+        holder = POLL_LOCK.read_text(encoding="utf-8").strip()
+        # A hook killed mid-poll (e.g. Claude Code cancelled it) leaves its lock
+        # behind: take it over at once instead of stalling every other session.
+        if (holder and not pid_alive(holder)) or \
+                time.time() - POLL_LOCK.stat().st_mtime > 90:  # fallback: stale lock
+            POLL_LOCK.unlink(missing_ok=True)
+            return try_lock_once()
+    except OSError:
+        pass
+    return False
+
+
+def try_lock_once() -> bool:
     try:
         fd = os.open(POLL_LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         os.write(fd, str(os.getpid()).encode())
         os.close(fd)
         return True
     except FileExistsError:
-        try:
-            if time.time() - POLL_LOCK.stat().st_mtime > 90:  # stale lock
-                POLL_LOCK.unlink(missing_ok=True)
-        except FileNotFoundError:
-            pass
         return False
 
 
@@ -289,6 +339,9 @@ def newest_pending_msg_id() -> int | None:
     best = None
     for p in PENDING_DIR.glob("*.json"):
         d = load_json(p, {})
+        if d and "pid" in d and not pid_alive(d["pid"]):
+            p.unlink(missing_ok=True)  # left behind by a killed hook
+            continue
         if d and (best is None or d.get("sent_at", 0) > best.get("sent_at", 0)):
             best = d
     return best.get("message_id") if best else None

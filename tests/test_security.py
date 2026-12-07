@@ -438,6 +438,40 @@ class TestBackgroundMode(HookHarness):
         self.assertEqual(results["new"][0], 2)
         self.assertIn("for the newest", results["new"][2])
 
+    def _dead_pid(self):
+        p = subprocess.Popen([sys.executable, "-c", "pass"])
+        p.wait()
+        return p.pid
+
+    def test_lock_left_by_killed_hook_does_not_delay_replies(self):
+        # A hook killed mid-poll leaves poll.lock (with its pid) and its pending file.
+        self.configure(wait_seconds=20)
+        dead = self._dead_pid()
+        (self.home / "poll.lock").write_text(str(dead), encoding="utf-8")
+        (self.home / "pending").mkdir()
+        (self.home / "pending" / f"{dead}-1.json").write_text(json.dumps(
+            {"message_id": 1, "sent_at": time.time() + 60, "pid": dead,
+             "session_id": "killed"}), encoding="utf-8")
+        self.start_fake([private_msg(OWNER, "right away")])
+        start = time.time()
+        code, _, err = self.run_hook(rewake=True)
+        self.assertEqual(code, 2)
+        self.assertIn("right away", err)
+        self.assertLess(time.time() - start, 10, "stale lock stalled the reply")
+        self.assertFalse((self.home / "pending" / f"{dead}-1.json").exists())
+
+    def test_lock_of_live_poller_is_respected(self):
+        synchro.set_home(self.home)
+        try:
+            (self.home / "poll.lock").write_text(str(os.getpid()), encoding="utf-8")
+            self.assertFalse(synchro.try_lock())
+            self.assertTrue((self.home / "poll.lock").exists())
+            (self.home / "poll.lock").write_text(str(self._dead_pid()), encoding="utf-8")
+            self.assertTrue(synchro.try_lock())
+        finally:
+            synchro.set_home(os.environ.get("CLAUDE_SYNCHRO_HOME",
+                                            Path.home() / ".claude-synchro"))
+
     def test_other_sessions_are_not_superseded(self):
         self.configure(wait_seconds=20)
         fake = self.start_fake([], [])
